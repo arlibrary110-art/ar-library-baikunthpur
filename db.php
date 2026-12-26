@@ -1,16 +1,9 @@
 <?php
 /**
- * AR Library - MongoDB database adapter.
+ * AR Library - MongoDB database adapter (Optimized for Speed & Concurrency).
  *
- * The application keeps its existing mysqli-like prepare/query API so the
- * existing PHP pages and APIs do not need to be rewritten into Mongo queries.
- * Each request loads the configured MongoDB collections into an in-memory
- * SQLite database, runs the existing SQL, and synchronizes changed tables back
- * to MongoDB at request shutdown.
- *
- * Required Render environment variables:
- *   MONGODB_URI
- *   MONGODB_DATABASE (optional; defaults to ar_library)
+ * Uses Lazy Write Locking so read-only (GET) requests run without blocking
+ * each other or incurring extra MongoDB round-trips.
  */
 @date_default_timezone_set('Asia/Kolkata');
 
@@ -83,18 +76,20 @@ final class ARMongoStatement {
 }
 
 final class ARMongoDB {
+    private static ?\MongoDB\Client $sharedClient = null;
+    private static string $sharedUri = '';
+
     private SQLite3 $sqlite;
     private string $databaseName;
     private $client;
     private $database;
-    private array $tables = [];
     private array $dirty = [];
     private bool $loaded = false;
     private array $loadedTables = [];
     private bool $inTransaction = false;
     private ?string $syncLockOwner = null;
     private const SYNC_LOCK_ID = 'ar_library_global_sync';
-    private const SYNC_LOCK_LEASE_MS = 300000; // 5 minutes; refreshed during SQL work and before MongoDB writes
+    private const SYNC_LOCK_LEASE_MS = 300000;
     private float $lastLockRenewalAt = 0.0;
     public string $error = '';
     public int $errno = 0;
@@ -183,27 +178,28 @@ final class ARMongoDB {
         }
 
         try {
-            $this->client = new \MongoDB\Client($uri, [], [
-                'serverSelectionTimeoutMS' => 10000,
-                'connectTimeoutMS' => 10000,
-            ]);
+            if (self::$sharedClient === null || self::$sharedUri !== $uri) {
+                self::$sharedClient = new \MongoDB\Client($uri, [], [
+                    'serverSelectionTimeoutMS' => 10000,
+                    'connectTimeoutMS' => 10000,
+                ]);
+                self::$sharedUri = $uri;
+            }
+            $this->client = self::$sharedClient;
             $this->database = $this->client->selectDatabase($this->databaseName);
-            // A filesystem flock is local to one container and cannot serialize
-            // requests running on separate Render instances. Use one atomic MongoDB
-            // lease document so every instance shares the same load/modify/flush lock.
-            $this->acquireDistributedSyncLock();
+
             $this->sqlite = new SQLite3(':memory:');
             $this->sqlite->busyTimeout(5000);
             $this->sqlite->exec('PRAGMA foreign_keys=OFF');
-            // Keep temporary sort/grouping tables in memory to reduce temporary
-            // storage overhead for this already in-memory request database.
             $this->sqlite->exec('PRAGMA temp_store=MEMORY');
             $this->registerFunctions();
             $this->createSchema();
             $this->ensureMongoIndexes();
-            // Load only the small set needed for bootstrap. Other tables are loaded lazily per SQL request.
+
+            // Load only small bootstrap tables. No global lock is acquired for read-only requests.
             $this->loadMongoTables(['staff','library_settings','fee_settings']);
             $this->seedDefaults();
+
             register_shutdown_function(function () {
                 $previousHandler = set_error_handler(function ($severity, $message, $file, $line) {
                     throw new ErrorException($message, 0, $severity, $file, $line);
@@ -213,11 +209,7 @@ final class ARMongoDB {
                 } catch (Throwable $e) {
                     error_log('MongoDB sync failed: ' . $e->getMessage());
                 } finally {
-                    if ($previousHandler !== null) {
-                        restore_error_handler();
-                    } else {
-                        restore_error_handler();
-                    }
+                    restore_error_handler();
                     $this->releaseDistributedSyncLock();
                 }
             });
@@ -226,14 +218,35 @@ final class ARMongoDB {
         }
     }
 
+    private function ensureWriteLock(): void {
+        if ($this->syncLockOwner !== null) {
+            $this->keepDistributedSyncLockFresh();
+            return;
+        }
+        $this->acquireDistributedSyncLock();
+        $previouslyLoaded = array_keys($this->loadedTables);
+        if ($previouslyLoaded) {
+            $this->loadedTables = [];
+            $this->loaded = false;
+            foreach ($previouslyLoaded as $t) {
+                $this->sqlite->exec('DELETE FROM "' . $t . '"');
+            }
+            $this->loadMongoTables($previouslyLoaded);
+        }
+    }
+
+    private function isWriteSql(string $sql): bool {
+        return (bool)preg_match('/^\s*(INSERT|UPDATE|DELETE|REPLACE|DROP\s+TABLE)\b/i', $sql);
+    }
+
     private function acquireDistributedSyncLock(): void {
+        if ($this->syncLockOwner !== null) return;
         $locks = $this->database->selectCollection('_ar_library_locks');
-        $this->syncLockOwner = bin2hex(random_bytes(16));
+        $owner = bin2hex(random_bytes(16));
         $epoch = new \MongoDB\BSON\UTCDateTime(0);
         try {
             $locks->insertOne(['_id' => self::SYNC_LOCK_ID, 'owner' => '', 'expiresAt' => $epoch]);
         } catch (\MongoDB\Driver\Exception\BulkWriteException $e) {
-            // The shared lock record already exists; that is the normal case.
             if (stripos($e->getMessage(), 'duplicate key') === false && stripos($e->getMessage(), 'E11000') === false) throw $e;
         }
         $deadline = microtime(true) + 45.0;
@@ -244,25 +257,27 @@ final class ARMongoDB {
             $expires = new \MongoDB\BSON\UTCDateTime($nowMs + self::SYNC_LOCK_LEASE_MS);
             $doc = $locks->findOneAndUpdate(
                 ['_id' => self::SYNC_LOCK_ID, '$or' => [
-                    ['owner' => $this->syncLockOwner],
+                    ['owner' => $owner],
                     ['expiresAt' => ['$lte' => $nowDate]],
                     ['expiresAt' => ['$exists' => false]],
-                    // Recover only when the stored heartbeat is older than the lease.
                     ['renewedAt' => ['$lte' => $staleBefore]],
                     ['renewedAt' => ['$exists' => false], 'acquiredAt' => ['$lte' => $staleBefore]],
                 ]],
-                ['$set' => ['owner' => $this->syncLockOwner, 'expiresAt' => $expires, 'acquiredAt' => $nowDate]],
+                ['$set' => ['owner' => $owner, 'expiresAt' => $expires, 'acquiredAt' => $nowDate]],
                 ['returnDocument' => \MongoDB\Operation\FindOneAndUpdate::RETURN_DOCUMENT_AFTER]
             );
-            if ($doc && ($doc['owner'] ?? null) === $this->syncLockOwner) { $this->lastLockRenewalAt = microtime(true); return; }
-            usleep(200000);
+            if ($doc && ($doc['owner'] ?? null) === $owner) {
+                $this->syncLockOwner = $owner;
+                $this->lastLockRenewalAt = microtime(true);
+                return;
+            }
+            usleep(100000);
         } while (microtime(true) < $deadline);
-        $this->syncLockOwner = null;
         throw new RuntimeException('Could not acquire shared database synchronization lock within 45 seconds. Please retry.');
     }
 
     private function renewDistributedSyncLock(): void {
-        if ($this->syncLockOwner === null) throw new RuntimeException('Database synchronization lock is not held.');
+        if ($this->syncLockOwner === null) return;
         $now = new \MongoDB\BSON\UTCDateTime((int) floor(microtime(true) * 1000));
         $expires = new \MongoDB\BSON\UTCDateTime((int) floor(microtime(true) * 1000) + self::SYNC_LOCK_LEASE_MS);
         $result = $this->database->selectCollection('_ar_library_locks')->updateOne(
@@ -275,9 +290,8 @@ final class ARMongoDB {
         $this->lastLockRenewalAt = microtime(true);
     }
 
-    /** Renew the distributed lease periodically during long-running SQL/API requests. */
     private function keepDistributedSyncLockFresh(bool $force = false): void {
-        if ($this->syncLockOwner === null) throw new RuntimeException('Database synchronization lock is not held.');
+        if ($this->syncLockOwner === null) return;
         if ($force || (microtime(true) - $this->lastLockRenewalAt) >= 30.0) {
             $this->renewDistributedSyncLock();
         }
@@ -303,7 +317,6 @@ final class ARMongoDB {
         $this->errno = 1;
         $this->sqlite = new SQLite3(':memory:');
     }
-
     private function registerFunctions(): void {
         $this->sqlite->createFunction('CURDATE', fn() => date('Y-m-d'), 0);
         $this->sqlite->createFunction('NOW', fn() => date('Y-m-d H:i:s'), 0);
@@ -350,36 +363,16 @@ final class ARMongoDB {
             $this->sqlite->exec('CREATE TABLE IF NOT EXISTS "'.$table.'" ('.implode(',',$cols).')');
         }
         $indexes = [
-            'members' => [
-                ['member_id'], ['phone'], ['status'], ['validity_date'], ['joining_date']
-            ],
-            'member_fees' => [
-                ['member_id'], ['status'], ['payment_date'], ['due_date'], ['receipt_no']
-            ],
-            'payments' => [
-                ['member_id'], ['member_code'], ['payment_date'], ['receipt_no']
-            ],
-            'member_seats' => [
-                ['member_id'], ['status'], ['end_date'], ['seat_no']
-            ],
-            'attendance' => [
-                ['member_id'], ['attendance_date'], ['status']
-            ],
-            'enquiries' => [
-                ['status'], ['created_at']
-            ],
-            'expenses' => [
-                ['expense_date'], ['category']
-            ],
-            'activity_logs' => [
-                ['staff_id'], ['created_at'], ['action']
-            ],
-            'staff_permissions' => [
-                ['staff_id'], ['permission_key']
-            ],
-            'member_messages' => [
-                ['created_at'], ['staff_id']
-            ],
+            'members' => [['member_id'], ['phone'], ['status'], ['validity_date'], ['joining_date']],
+            'member_fees' => [['member_id'], ['status'], ['payment_date'], ['due_date'], ['receipt_no']],
+            'payments' => [['member_id'], ['member_code'], ['payment_date'], ['receipt_no']],
+            'member_seats' => [['member_id'], ['status'], ['end_date'], ['seat_no']],
+            'attendance' => [['member_id'], ['attendance_date'], ['status']],
+            'enquiries' => [['status'], ['created_at']],
+            'expenses' => [['expense_date'], ['category']],
+            'activity_logs' => [['staff_id'], ['created_at'], ['action']],
+            'staff_permissions' => [['staff_id'], ['permission_key']],
+            'member_messages' => [['created_at'], ['staff_id']],
         ];
         foreach ($indexes as $table => $colsList) {
             foreach ($colsList as $cols) {
@@ -393,9 +386,6 @@ final class ARMongoDB {
     }
 
     private function ensureMongoIndexes(): void {
-        // Keep index setup idempotent but avoid reissuing every createIndex call
-        // on every PHP request. A versioned marker lets new index definitions run
-        // once per container after deployment; MongoDB itself remains authoritative.
         $marker = '/tmp/ar_library_mongo_indexes_ready_v3';
         if (is_file($marker)) return;
         $indexes = [
@@ -418,17 +408,12 @@ final class ARMongoDB {
                 $collection->createIndex($keys, ['unique'=>true]);
                 $uniquePatterns[implode(',', $fields)] = true;
             }
-            // Enforce composite primary keys (for example staff_permissions) in
-            // MongoDB too, not only in the per-request SQLite compatibility DB.
             $primary = $def['pk'] ?? [];
             if ($primary && $primary !== ['id'] && !isset($uniquePatterns[implode(',', $primary)])) {
                 $keys=[]; foreach($primary as $field) $keys[$field]=1;
                 $collection->createIndex($keys, ['unique'=>true]);
             }
             foreach (($indexes[$table] ?? []) as $keys) {
-                // Do not request a second index with the same key pattern as a
-                // schema-enforced unique index; MongoDB rejects same-name indexes
-                // when the options differ (for example member_id_1 unique vs non-unique).
                 $duplicatesUnique = false;
                 foreach (($def['unique'] ?? []) as $uniqueFields) {
                     $uniqueKeys = [];
@@ -461,24 +446,17 @@ final class ARMongoDB {
             if (!isset(self::SCHEMA[$table]) || isset($this->loadedTables[$table])) continue;
             $def = self::SCHEMA[$table];
             $collection = $this->database->selectCollection($table);
-            // Import only fields understood by the SQLite compatibility schema.
-            // A larger cursor batch reduces MongoDB round-trips when a table is
-            // loaded in full, while projection avoids transferring unrelated fields.
             $projection = array_fill_keys($def['columns'], 1);
             $cursor = $collection->find([], [
                 'sort' => ['id' => 1],
-                'batchSize' => 500,
+                'batchSize' => 1000,
                 'projection' => $projection,
             ]);
-            // Batch SQLite imports in a transaction to avoid an implicit disk-style
-            // commit for every row. Reuse an application transaction when one exists.
             $ownsTransaction = !$this->inTransaction;
             if ($ownsTransaction && !$this->sqlite->exec('BEGIN')) {
                 throw new RuntimeException('Could not start SQLite import transaction for '.$table);
             }
             try {
-                // Reuse prepared INSERT statements for rows with the same available columns.
-                // This avoids preparing a new SQLite statement for every MongoDB document.
                 $insertStatements = [];
                 $loadedDocumentCount = 0;
                 foreach ($cursor as $doc) {
@@ -531,13 +509,30 @@ final class ARMongoDB {
     private function seedDefaults(): void {
         $count=(int)($this->sqlite->querySingle('SELECT COUNT(*) FROM staff')??0);
         if($count===0){
+            $this->ensureWriteLock();
             $this->sqlite->exec("INSERT INTO staff(staff_id,name,password,role,status,created_at) VALUES('STF-001','Administrator','$2y$12$3R2/WsLLy8JphNj6BD4id.lw.2.RI9HHlUi83RbQU2FrbUAZWj8H2','admin','active',NOW())");
             $this->dirty['staff']=true;
         }
         $settings=['library_name'=>'AR LIBRARY','phone'=>'8349852152','address'=>'Ward No. 15, Sarkari Hospital ke Samane, Baikunthpur, Rewa, Madhya Pradesh - 486441','opening_time'=>'08:00','closing_time'=>'20:00','morning_end'=>'14:00','evening_start'=>'14:00','total_seats'=>'79','total_lockers'=>'79','monthly_fee'=>'1100','currency'=>'INR','receipt_footer'=>'Thank you for choosing AR Library.','attendance_latitude'=>'24.735323','attendance_longitude'=>'81.409182','attendance_radius_meters'=>'100'];
-        foreach($settings as $k=>$v){$exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM library_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");if(!$exists){$st=$this->sqlite->prepare('INSERT INTO library_settings(setting_key,setting_value) VALUES(?,?)');$st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();$this->dirty['library_settings']=true;}}
+        foreach($settings as $k=>$v){
+            $exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM library_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");
+            if(!$exists){
+                $this->ensureWriteLock();
+                $st=$this->sqlite->prepare('INSERT INTO library_settings(setting_key,setting_value) VALUES(?,?)');
+                $st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();
+                $this->dirty['library_settings']=true;
+            }
+        }
         $fees=['half_day_one'=>600,'half_day_three'=>1710,'half_day_six'=>3240,'half_reserved_one'=>800,'half_reserved_three'=>2280,'half_reserved_six'=>4320,'full_day_one'=>1100,'full_day_three'=>3135,'full_day_six'=>5940,'full_reserved_one'=>1300,'full_reserved_three'=>3705,'full_reserved_six'=>7020];
-        foreach($fees as $k=>$v){$exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM fee_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");if(!$exists){$st=$this->sqlite->prepare('INSERT INTO fee_settings(setting_key,setting_value) VALUES(?,?)');$st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();$this->dirty['fee_settings']=true;}}
+        foreach($fees as $k=>$v){
+            $exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM fee_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");
+            if(!$exists){
+                $this->ensureWriteLock();
+                $st=$this->sqlite->prepare('INSERT INTO fee_settings(setting_key,setting_value) VALUES(?,?)');
+                $st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();
+                $this->dirty['fee_settings']=true;
+            }
+        }
     }
 
     private function flushDirty(): void {
@@ -545,9 +540,8 @@ final class ARMongoDB {
         $tables = array_values(array_filter(array_keys($this->dirty), fn($table) => isset(self::SCHEMA[$table])));
         if (!$tables) { $this->dirty = []; return; }
 
-        // Prepare snapshots before opening the MongoDB transaction. The global
-        // distributed lock prevents another application request from changing
-        // the authoritative collections while these snapshots are prepared.
+        $this->ensureWriteLock();
+
         $snapshots = [];
         foreach ($tables as $table) {
             $this->keepDistributedSyncLockFresh(true);
@@ -577,8 +571,6 @@ final class ARMongoDB {
             ]);
 
             foreach ($snapshots as $table => $docs) {
-                // The lock renewal is deliberately outside the transaction; the
-                // lock collection is coordination metadata, not application data.
                 $this->keepDistributedSyncLockFresh(true);
                 $collection = $this->database->selectCollection($table);
                 $collection->deleteMany([], ['session' => $session]);
@@ -590,8 +582,6 @@ final class ARMongoDB {
             $this->dirty = [];
         } catch (Throwable $e) {
             if ($session) { try { $session->abortTransaction(); } catch (Throwable $ignored) {} }
-            // Keep dirty markers intact: callers must treat this request as failed,
-            // and a later explicit retry can attempt the complete atomic flush.
             throw new RuntimeException('Atomic MongoDB sync failed; no partial table sync was committed: '.$e->getMessage(), 0, $e);
         } finally {
             if ($session) $session->endSession();
@@ -609,7 +599,11 @@ final class ARMongoDB {
     public function query(string $sql) { $this->affected_rows=0;$this->error='';$this->errno=0;return $this->executeSql($sql,[],[],null); }
     public function real_escape_string($value): string { return SQLite3::escapeString((string)$value); }
     public function set_charset($charset): bool { return true; }
-    public function begin_transaction(): bool { $this->inTransaction=true; return $this->sqlite->exec('BEGIN'); }
+    public function begin_transaction(): bool {
+        $this->ensureWriteLock();
+        $this->inTransaction=true;
+        return $this->sqlite->exec('BEGIN');
+    }
     public function commit(): bool { $ok=$this->sqlite->exec('COMMIT');$this->inTransaction=false;return $ok; }
     public function rollback(): bool { $ok=$this->sqlite->exec('ROLLBACK');$this->inTransaction=false;return $ok; }
     public function syncNow(): void {
@@ -623,7 +617,8 @@ final class ARMongoDB {
     public function multi_query(string $sql): bool { $ok=true;foreach($this->splitSql($sql) as $part){if(!$this->query($part)){$ok=false;break;}}return $ok; }
 
     public function executePrepared(string $sql,array $refs,array $types,ARMongoStatement $stmt): bool {
-        $this->keepDistributedSyncLockFresh();
+        if ($this->isWriteSql($sql)) $this->ensureWriteLock();
+        else $this->keepDistributedSyncLockFresh();
         $this->ensureTablesForSql($sql);
         $vals=[];foreach($refs as $i=>$v){$type=$types[$i]??'s';if($type==='i')$vals[]=(int)$v;elseif($type==='d')$vals[]=(float)$v;elseif($type==='b')$vals[]=(int)$v;else$vals[]=$v;}
         $converted=$this->rewriteSql($sql);
@@ -637,7 +632,8 @@ final class ARMongoDB {
     }
 
     private function executeSql(string $sql,array $vals,array $types,?ARMongoStatement $stmt){
-        $this->keepDistributedSyncLockFresh();
+        if ($this->isWriteSql($sql)) $this->ensureWriteLock();
+        else $this->keepDistributedSyncLockFresh();
         $this->ensureTablesForSql($sql);
         $s=trim($this->rewriteSql($sql));if($s==='')return true;
         if(preg_match('/^\s*(CREATE|ALTER|DROP|SET)\b/i',$s)){
@@ -699,9 +695,6 @@ final class ARMongoDB {
         foreach (($indexes[$table] ?? []) as $fields) foreach ($fields as $field) $indexedColumns[$field] = true;
         foreach ($def['columns'] as $column) {
             $type = $def['types'][$column] ?? 'TEXT';
-            // MySQL cannot index an unbounded TEXT column without a prefix. Use
-            // VARCHAR(191) for indexed text fields so SQL backups restore cleanly
-            // and unique keys retain full-value semantics for normal library IDs.
             $mysqlType = $type === 'INTEGER' ? 'INT' : ($type === 'REAL' ? 'DECIMAL(12,2)' : (isset($indexedColumns[$column]) ? 'VARCHAR(191)' : 'TEXT'));
             $notNull = ($column === 'id' || in_array($column, $primary, true) || array_reduce($unique, fn($found, $fields) => $found || in_array($column, $fields, true), false)) ? ' NOT NULL' : '';
             $parts[] = '`' . $column . '` ' . $mysqlType . $notNull . ($column === 'id' ? ' AUTO_INCREMENT' : '');
@@ -712,7 +705,6 @@ final class ARMongoDB {
             $parts[] = 'UNIQUE KEY `' . $name . '` (' . implode(',', array_map(fn($c) => '`' . $c . '`', $fields)) . ')';
         }
         foreach (($indexes[$table] ?? []) as $fields) {
-            // Do not emit a redundant non-unique index for a primary/unique key.
             if ($fields === $primary || in_array($fields, $unique, true)) continue;
             $name = 'idx_' . $table . '_' . implode('_', $fields);
             $parts[] = 'KEY `' . $name . '` (' . implode(',', array_map(fn($c) => '`' . $c . '`', $fields)) . ')';
