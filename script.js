@@ -228,7 +228,8 @@ window.openWhatsApp=function(phone,message){
  const raw=String(phone||'').replace(/\D/g,'');
  if(!raw){alert('This member does not have a phone number.');return;}
  const normalized=raw.length===10?'91'+raw:raw;
- window.open('https://wa.me(message||''),'_blank','noopener');
+window.open('https://wa.me' + normalized + '?text=' + encodeURIComponent(message || ''), '_blank', 'noopener');
+
 };
 window.whatsappFee=function(x){
  const name=x.name||x.member_name||x.member_code||'Member';
