@@ -1,11 +1,9 @@
 <?php
 require_once __DIR__ . "/security.php";
-require_once "db.php";
+require_once __DIR__ . "/db.php";
 header("Content-Type: application/json; charset=utf-8");
 
 function json_response($success, $message = "", $extra = [], $status = 200) {
-    // Member API has its own response helper, so explicitly flush pending
-    // MongoDB writes before any successful mutation response is sent.
     if ($success && isset($GLOBALS['conn']) && is_object($GLOBALS['conn']) && method_exists($GLOBALS['conn'], 'syncNow')) {
         try { $GLOBALS['conn']->syncNow(); }
         catch (Throwable $syncError) {
@@ -16,7 +14,6 @@ function json_response($success, $message = "", $extra = [], $status = 200) {
             $status = 500;
         }
     }
-    // Keep API responses JSON-only and send the intended HTTP status code.
     http_response_code((int)$status);
     header("Content-Type: application/json; charset=utf-8");
     header("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
@@ -27,72 +24,28 @@ function json_response($success, $message = "", $extra = [], $status = 200) {
     exit;
 }
 
-function member_login_rate_limited($memberId, $recordFailure = false) {
-    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
-    // Key by IP + Member ID, not phone number, so changing phone input cannot
-    // reset the counter for repeated attempts against the same account.
-    $rateKey = hash('sha256', strtolower(trim($memberId)) . '|' . $ip);
-    $rateFile = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_member_login_' . $rateKey . '.json';
-    $handle = @fopen($rateFile, 'c+');
-    if (!$handle) return false; // Do not lock out all members if temp storage is unavailable.
-    $now = time();
-    $limited = false;
-    if (flock($handle, LOCK_EX)) {
-        $raw = stream_get_contents($handle);
-        $attempts = json_decode((string)$raw, true);
-        if (!is_array($attempts)) $attempts = [];
-        $attempts = array_values(array_filter($attempts, static function ($t) use ($now) {
-            return is_numeric($t) && (int)$t > $now - 900;
-        }));
-        if (count($attempts) >= 5) {
-            $limited = true;
-        } elseif ($recordFailure) {
-            $attempts[] = $now;
-            ftruncate($handle, 0);
-            rewind($handle);
-            fwrite($handle, json_encode($attempts));
-            fflush($handle);
-        }
-        flock($handle, LOCK_UN);
-    }
-    fclose($handle);
-    return $limited;
-}
-
-function member_login_rate_reset($memberId) {
-    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
-    $rateKey = hash('sha256', strtolower(trim($memberId)) . '|' . $ip);
-    $rateFile = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_member_login_' . $rateKey . '.json';
-    $handle = @fopen($rateFile, 'c+');
-    if (!$handle) return;
-    if (flock($handle, LOCK_EX)) {
-        ftruncate($handle, 0);
-        fflush($handle);
-        flock($handle, LOCK_UN);
-    }
-    fclose($handle);
-}
-
 function require_member() {
     if (!isset($_SESSION["member_app_id"])) {
-        http_response_code(401);
-        json_response(false, "Member login required");
+        json_response(false, "Member login required", [], 401);
     }
 }
 
 $action = $_GET["action"] ?? "";
 
-if ($_SERVER["REQUEST_METHOD"] === "POST") require_csrf();
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    verify_state_change();
+    require_csrf();
+}
 
 if ($action === "login" && $_SERVER["REQUEST_METHOD"] === "POST") {
-    $memberId = trim($_POST["member_id"] ?? "");
-    $phone = trim($_POST["phone"] ?? "");
+    $memberId = trim((string)($_POST["member_id"] ?? ""));
+    $phone = trim((string)($_POST["phone"] ?? ""));
 
     if ($memberId === "" || $phone === "") {
-        json_response(false, "Member ID and phone number are required");
+        json_response(false, "Member ID and phone number are required", [], 422);
     }
 
-    if (member_login_rate_limited($memberId)) {
+    if (ar_rate_limit_check('member_login', $memberId)) {
         json_response(false, "Too many login attempts. Please try again after 15 minutes.", [], 429);
     }
 
@@ -101,25 +54,42 @@ if ($action === "login" && $_SERVER["REQUEST_METHOD"] === "POST") {
                 shift, joining_date, validity_date, status
          FROM members
          WHERE member_id = ?
-           AND phone = ?
          LIMIT 1"
     );
 
-    if (!$stmt) json_response(false, "Database error");
-    $stmt->bind_param("ss", $memberId, $phone);
+    if (!$stmt) json_response(false, "Database error", [], 500);
+    $stmt->bind_param("s", $memberId);
     $stmt->execute();
     $result = $stmt->get_result();
     $member = $result->fetch_assoc();
+    $stmt->close();
 
-    if (!$member) {
-        member_login_rate_limited($memberId, true);
-        json_response(false, "Member ID or phone number is incorrect");
+    if (!$member || !ar_phone_matches((string)($member["phone"] ?? ""), $phone)) {
+        ar_rate_limit_check('member_login', $memberId, true);
+        json_response(false, "Member ID or phone number is incorrect", [], 401);
     }
-    if (strtolower((string)$member["status"]) !== "active") json_response(false, "Your membership is not active");
-    if (!empty($member["validity_date"]) && $member["validity_date"] < date("Y-m-d")) json_response(false, "Your membership has expired");
 
-    // A successful login clears earlier failed attempts for this account/IP.
-    member_login_rate_reset($memberId);
+    if (strtolower((string)$member["status"]) !== "active") {
+        json_response(false, "Your membership is not active", [], 403);
+    }
+    if (!empty($member["validity_date"]) && $member["validity_date"] < date("Y-m-d")) {
+        json_response(false, "Your membership has expired", [], 403);
+    }
+
+    // Automatically upgrade legacy plaintext phone number to AES-256-GCM on login.
+    $storedPhone = trim((string)($member["phone"] ?? ""));
+    if ($storedPhone !== "" && !str_starts_with($storedPhone, "enc:v1:")) {
+        $encPhone = ar_encrypt_phone($storedPhone);
+        $up = $conn->prepare("UPDATE members SET phone = ? WHERE id = ?");
+        if ($up) {
+            $midInt = (int)$member["id"];
+            $up->bind_param("si", $encPhone, $midInt);
+            $up->execute();
+            $up->close();
+        }
+    }
+
+    ar_rate_limit_reset('member_login', $memberId);
     session_regenerate_id(true);
     $_SESSION["member_app_id"] = (int)$member["id"];
     $_SESSION["member_app_member_id"] = $member["member_id"];
@@ -127,7 +97,6 @@ if ($action === "login" && $_SERVER["REQUEST_METHOD"] === "POST") {
     unset($member["phone"]);
     json_response(true, "Login successful", ["member" => $member]);
 }
-
 
 if ($action === "profile_update" && $_SERVER["REQUEST_METHOD"] === "POST") {
     require_member();
@@ -138,25 +107,22 @@ if ($action === "profile_update" && $_SERVER["REQUEST_METHOD"] === "POST") {
     if ($birthday !== "") {
         $date = DateTime::createFromFormat('!Y-m-d', $birthday);
         if (!$date || $date->format('Y-m-d') !== $birthday) {
-            http_response_code(422);
-            json_response(false, "Please enter a valid birthday.");
+            json_response(false, "Please enter a valid birthday.", [], 422);
         }
         if ($birthday > date('Y-m-d')) {
-            http_response_code(422);
-            json_response(false, "Birthday cannot be in the future.");
+            json_response(false, "Birthday cannot be in the future.", [], 422);
         }
     }
     if (strlen($address) > 500) {
-        http_response_code(422);
-        json_response(false, "Address must be 500 characters or fewer.");
+        json_response(false, "Address must be 500 characters or fewer.", [], 422);
     }
 
     $stmt = $conn->prepare("UPDATE members SET date_of_birth = NULLIF(?, ''), address = ? WHERE id = ?");
-    if (!$stmt) json_response(false, "Could not prepare profile update.");
+    if (!$stmt) json_response(false, "Could not prepare profile update.", [], 500);
     $stmt->bind_param("ssi", $birthday, $address, $id);
     $ok = $stmt->execute();
     $stmt->close();
-    if (!$ok) json_response(false, "Could not update profile. Please try again.");
+    if (!$ok) json_response(false, "Could not update profile. Please try again.", [], 500);
     json_response(true, "Profile updated successfully.");
 }
 
@@ -166,7 +132,6 @@ if ($action === "notifications") {
     $notifications = [];
     $today = new DateTimeImmutable(date("Y-m-d"));
 
-    // Library-wide notices posted by Admin/Staff remain visible for 24 hours.
     $msgStmt = $conn->query("SELECT title,message,created_at FROM member_messages WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR) ORDER BY id DESC LIMIT 10");
     if ($msgStmt) {
         while ($notice = $msgStmt->fetch_assoc()) {
@@ -183,12 +148,12 @@ if ($action === "notifications") {
     }
 
     $stmt = $conn->prepare("SELECT name, validity_date FROM members WHERE id = ? LIMIT 1");
-    if (!$stmt) json_response(false, "Database error");
+    if (!$stmt) json_response(false, "Database error", [], 500);
     $stmt->bind_param("i", $id);
     $stmt->execute();
     $member = $stmt->get_result()->fetch_assoc();
     $stmt->close();
-    if (!$member) json_response(false, "Member not found");
+    if (!$member) json_response(false, "Member not found", [], 404);
 
     $validity = trim((string)($member["validity_date"] ?? ""));
     if ($validity !== "") {
@@ -249,7 +214,6 @@ if ($action === "notifications") {
     usort($notifications, fn($a,$b)=>(int)$a["priority"] <=> (int)$b["priority"]);
     json_response(true, "", ["notifications"=>$notifications, "count"=>count($notifications)]);
 }
-
 if ($action === "logout") {
     if ($_SERVER["REQUEST_METHOD"] !== "POST") json_response(false, "Invalid logout request", [], 405);
     unset($_SESSION["member_app_id"], $_SESSION["member_app_member_id"]);
@@ -268,7 +232,11 @@ if ($action === "me") {
     $stmt->bind_param("i", $id);
     $stmt->execute();
     $member = $stmt->get_result()->fetch_assoc();
-    if (!$member) json_response(false, "Member not found");
+    $stmt->close();
+    if (!$member) json_response(false, "Member not found", [], 404);
+
+    // Decrypt stored phone for display inside the authenticated member app
+    $member["phone"] = ar_decrypt_phone((string)($member["phone"] ?? ""));
 
     // Father names are stored in library_settings using a member-specific key.
     $fatherKey = 'member_father_' . $id;
@@ -280,14 +248,14 @@ if ($action === "me") {
             $member["father_name"] = (string)($fatherRow["setting_value"] ?? "");
         } else {
             $fatherStmt->close();
-            json_response(false, "Could not load member profile details");
+            json_response(false, "Could not load member profile details", [], 500);
         }
         $fatherStmt->close();
     } else {
-        json_response(false, "Could not prepare member profile details");
+        json_response(false, "Could not prepare member profile details", [], 500);
     }
 
-    // Current assigned seat for this member. Full Day remains a single assignment.
+    // Current assigned seat for this member.
     $seatNo = null;
     $seatStmt = $conn->prepare(
         "SELECT seat_no
@@ -320,9 +288,7 @@ if ($action === "me") {
         $feeDue = (float)($feeRow['due_amount'] ?? 0);
         $feeStmt->close();
     }
-    // New members can appear in the admin Due list even before a Pending
-    // member_fees row exists. Mirror that Due calculation here so Member App
-    // shows the same pending amount instead of ₹0.
+
     if ($feeDue <= 0) {
         $feeCountStmt = $conn->prepare(
             "SELECT COUNT(*) AS fee_count
@@ -338,7 +304,6 @@ if ($action === "me") {
             $feeCountStmt->close();
         }
 
-        // Only calculate the plan amount when this member has no fee history.
         if ($feeCount === 0) {
             $feeSettings = [];
             $settingsResult = $conn->query("SELECT setting_key, setting_value FROM fee_settings");
@@ -395,10 +360,9 @@ if ($action === "me") {
     $res = $stmt->get_result();
     $attendance = [];
     while ($row = $res->fetch_assoc()) $attendance[] = $row;
+    $stmt->close();
 
-    // Calendar uses a compact date/status list without the 400-row history cap.
-    // Keep the detailed attendance history query above limited for faster page loads.
-    $calendarAttendance = $attendance; // Safe fallback if compact calendar query is unavailable.
+    $calendarAttendance = $attendance;
     $calendarStmt = $conn->prepare(
         "SELECT attendance_date, status
          FROM attendance
@@ -445,4 +409,4 @@ if ($action === "me") {
     ]);
 }
 
-json_response(false, "Invalid action");
+json_response(false, "Invalid action", [], 400);
