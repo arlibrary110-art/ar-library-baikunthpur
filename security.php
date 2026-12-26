@@ -1,8 +1,6 @@
 <?php
 // Shared security helpers for AR Library Management System.
 if (session_status() !== PHP_SESSION_ACTIVE) {
-    // Harden PHP sessions before starting them. Keep the existing session
-    // lifetime policy unchanged so members are not unexpectedly logged out.
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
     ini_set('session.use_trans_sid', '0');
@@ -17,12 +15,10 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     session_start();
 }
 
-
 function private_storage_dir() {
     static $dir = null;
     if ($dir !== null) return $dir;
 
-    // In production the Docker image stores private files outside the web root.
     $protected = '/opt/ar_library_private';
     if (is_dir($protected)) {
         $dir = $protected;
@@ -39,18 +35,16 @@ function private_storage_dir() {
 }
 
 function json_out($ok, $message = '', $extra = [], $status = 200) {
-    // Do not report a successful API mutation until its MongoDB snapshot has
-    // committed. Shutdown-only sync is too late to change an already-sent response.
     if ($ok && isset($GLOBALS['conn']) && is_object($GLOBALS['conn']) && method_exists($GLOBALS['conn'], 'syncNow')) {
         try { $GLOBALS['conn']->syncNow(); }
         catch (Throwable $syncError) {
-            error_log('API response blocked by MongoDB sync failure: '.$syncError->getMessage());
-            $ok = false; $status = 500; $message = 'Database synchronization failed. Please retry; do not repeat payment unless you verify its status.'; $extra = [];
+            error_log('API response blocked by MongoDB sync failure: ' . $syncError->getMessage());
+            $ok = false;
+            $status = 500;
+            $message = 'Database synchronization failed. Please retry; do not repeat payment unless you verify its status.';
+            $extra = [];
         }
     }
-    // API endpoints must return clean JSON even if a PHP warning/notice was
-    // emitted by a library or database adapter earlier in the request.
-    // Discard buffered diagnostic output before sending the API payload.
     while (ob_get_level() > 0) { @ob_end_clean(); }
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
@@ -79,12 +73,14 @@ function require_csrf() {
 function require_staff() {
     if (empty($_SESSION['staff_id'])) json_out(false, 'Please login first.', [], 401);
 }
+
 function require_admin() {
     require_staff();
     if (strtolower((string)($_SESSION['staff_role'] ?? '')) !== 'admin') {
         json_out(false, 'Admin permission required for this action.', [], 403);
     }
 }
+
 function verify_state_change() {
     if ($_SERVER['REQUEST_METHOD'] === 'GET') return;
     $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
@@ -92,19 +88,123 @@ function verify_state_change() {
     $host = $_SERVER['HTTP_HOST'] ?? '';
     if ($origin !== '') {
         $o = parse_url($origin);
-        if (!$o || (($o['host'] ?? '') !== preg_replace('/:\\d+$/', '', $host))) {
+        if (!$o || (($o['host'] ?? '') !== preg_replace('/:\d+$/', '', $host))) {
             json_out(false, 'Invalid request origin.', [], 403);
         }
         return;
     }
     if ($referer !== '') {
         $r = parse_url($referer);
-        if (!$r || (($r['host'] ?? '') !== preg_replace('/:\\d+$/', '', $host))) {
+        if (!$r || (($r['host'] ?? '') !== preg_replace('/:\d+$/', '', $host))) {
             json_out(false, 'Invalid request source.', [], 403);
         }
     }
 }
 
+/* -------------------------------------------------------------------------
+   AES-256-GCM Encryption for Sensitive Member PII (Mobile Numbers)
+------------------------------------------------------------------------- */
+function ar_data_encryption_key(): string {
+    $configured = getenv('DATA_ENCRYPTION_KEY');
+    if ($configured !== false && trim((string)$configured) !== '') {
+        return hash('sha256', trim((string)$configured), true);
+    }
+    $mongo = (string)getenv('MONGODB_URI');
+    return hash('sha256', 'AR_LIBRARY_PII_ENC_KEY_V1|' . $mongo, true);
+}
+
+function ar_normalize_phone_digits(string $phone): string {
+    $digits = preg_replace('/\D+/', '', trim($phone));
+    if (strlen($digits) === 12 && str_starts_with($digits, '91')) {
+        return substr($digits, 2);
+    }
+    return $digits;
+}
+
+function ar_encrypt_phone(?string $phone): string {
+    $plain = trim((string)$phone);
+    if ($plain === '') return '';
+    if (str_starts_with($plain, 'enc:v1:')) return $plain;
+
+    if (!function_exists('openssl_encrypt')) return $plain;
+    $key = ar_data_encryption_key();
+    $iv = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    if ($cipher === false) return $plain;
+    return 'enc:v1:' . base64_encode($iv . $tag . $cipher);
+}
+
+function ar_decrypt_phone(?string $stored): string {
+    $val = trim((string)$stored);
+    if ($val === '' || !str_starts_with($val, 'enc:v1:')) return $val;
+
+    if (!function_exists('openssl_decrypt')) return '';
+    $raw = base64_decode(substr($val, 7), true);
+    if ($raw === false || strlen($raw) <= 28) return '';
+    $iv = substr($raw, 0, 12);
+    $tag = substr($raw, 12, 16);
+    $cipher = substr($raw, 28);
+    $plain = openssl_decrypt($cipher, 'aes-256-gcm', ar_data_encryption_key(), OPENSSL_RAW_DATA, $iv, $tag);
+    return $plain === false ? '' : $plain;
+}
+
+function ar_phone_matches(?string $stored, ?string $input): bool {
+    $a = ar_decrypt_phone($stored);
+    $b = ar_decrypt_phone($input);
+    if ($a === '' || $b === '') return false;
+    if (hash_equals($a, $b)) return true;
+    $da = ar_normalize_phone_digits($a);
+    $db = ar_normalize_phone_digits($b);
+    return ($da !== '' && $db !== '' && hash_equals($da, $db));
+}
+
+/* -------------------------------------------------------------------------
+   Shared Rate Limiter (Brute-Force Protection for Staff & Member Logins)
+------------------------------------------------------------------------- */
+function ar_rate_limit_check(string $bucket, string $identifier, bool $recordFailure = false, int $maxAttempts = 5, int $windowSeconds = 900): bool {
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $rateKey = hash('sha256', $bucket . '|' . strtolower(trim($identifier)) . '|' . $ip);
+    $rateFile = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_rl_' . $rateKey . '.json';
+    $handle = @fopen($rateFile, 'c+');
+    if (!$handle) return false;
+    $now = time();
+    $limited = false;
+    if (flock($handle, LOCK_EX)) {
+        $raw = stream_get_contents($handle);
+        $attempts = json_decode((string)$raw, true);
+        if (!is_array($attempts)) $attempts = [];
+        $attempts = array_values(array_filter($attempts, static function ($t) use ($now, $windowSeconds) {
+            return is_numeric($t) && (int)$t > $now - $windowSeconds;
+        }));
+        if (count($attempts) >= $maxAttempts) {
+            $limited = true;
+        } elseif ($recordFailure) {
+            $attempts[] = $now;
+            ftruncate($handle, 0);
+            rewind($handle);
+            fwrite($handle, json_encode($attempts));
+            fflush($handle);
+        }
+        flock($handle, LOCK_UN);
+    }
+    fclose($handle);
+    return $limited;
+}
+
+function ar_rate_limit_reset(string $bucket, string $identifier): void {
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $rateKey = hash('sha256', $bucket . '|' . strtolower(trim($identifier)) . '|' . $ip);
+    $rateFile = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_rl_' . $rateKey . '.json';
+    $handle = @fopen($rateFile, 'c+');
+    if (!$handle) return;
+    if (flock($handle, LOCK_EX)) {
+        ftruncate($handle, 0);
+        fflush($handle);
+        flock($handle, LOCK_UN);
+    }
+    fclose($handle);
+}
 function attendance_qr_secret(): string {
     $configured = getenv('ATTENDANCE_QR_SECRET');
     if ($configured !== false && trim((string)$configured) !== '') return trim((string)$configured);
@@ -113,8 +213,6 @@ function attendance_qr_secret(): string {
 }
 
 function attendance_qr_token(): string {
-    // Permanent office QR: the printed QR never expires or changes.
-    // The signature is deterministic for the configured library secret.
     $payload = 'AR_LIBRARY_PERMANENT_ATTENDANCE_QR_V1';
     $sig = hash_hmac('sha256', $payload, attendance_qr_secret());
     return 'permanent.' . substr($sig, 0, 32);
@@ -129,21 +227,22 @@ function app_log($action, $details='') {
     global $conn;
     if (!isset($conn) || !($conn instanceof ARMongoDB) || empty($_SESSION['staff_id'])) return;
     $s = $conn->prepare('INSERT INTO activity_logs(staff_id,action,details) VALUES(?,?,?)');
-    if ($s) { $sid=(string)$_SESSION['staff_id']; $s->bind_param('sss',$sid,$action,$details); $s->execute(); $s->close(); }
+    if ($s) {
+        $sid = (string)$_SESSION['staff_id'];
+        $s->bind_param('sss', $sid, $action, $details);
+        $s->execute();
+        $s->close();
+    }
 }
 
-
-/* -------------------------------------------------------------------------
-   Staff module permissions
-   Admin can grant/revoke module access for each staff account. Admin users
-   always have full access. Existing staff accounts keep the legacy access
-   until an admin explicitly saves a custom permission set.
-------------------------------------------------------------------------- */
 function ensure_staff_permissions_table() {
     global $conn;
     static $done = false;
     if ($done || !isset($conn) || !($conn instanceof ARMongoDB)) return;
-    if (!empty($_SESSION['_permissions_schema_ready'])) { $done = true; return; }
+    if (!empty($_SESSION['_permissions_schema_ready'])) {
+        $done = true;
+        return;
+    }
     @$conn->query("CREATE TABLE IF NOT EXISTS staff_permissions (
         staff_id VARCHAR(50) NOT NULL,
         permission_key VARCHAR(60) NOT NULL,
@@ -151,8 +250,6 @@ function ensure_staff_permissions_table() {
         PRIMARY KEY (staff_id, permission_key),
         INDEX idx_staff_perm(staff_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-    // Distinguish a staff member with no custom permissions from one whose
-    // custom permissions were intentionally cleared (Select All/Clear All).
     @$conn->query("ALTER TABLE staff ADD COLUMN permissions_configured TINYINT(1) NOT NULL DEFAULT 0 AFTER status");
     $_SESSION['_permissions_schema_ready'] = 1;
     $done = true;
@@ -188,23 +285,32 @@ function get_staff_permissions($staffId = null) {
     if ($isCurrent) {
         $targetRole = strtolower((string)($_SESSION['staff_role'] ?? ''));
     } else {
-        $rs=$conn->prepare('SELECT role FROM staff WHERE staff_id=? LIMIT 1');
-        if($rs){$rs->bind_param('s',$staffId);$rs->execute();$targetRole=strtolower((string)($rs->get_result()->fetch_assoc()['role'] ?? ''));$rs->close();}
+        $rs = $conn->prepare('SELECT role FROM staff WHERE staff_id=? LIMIT 1');
+        if ($rs) {
+            $rs->bind_param('s', $staffId);
+            $rs->execute();
+            $targetRole = strtolower((string)($rs->get_result()->fetch_assoc()['role'] ?? ''));
+            $rs->close();
+        }
     }
     if ($targetRole === 'admin') return array_keys(staff_permission_catalog());
     $configured = false;
     $cs = $conn->prepare('SELECT permissions_configured FROM staff WHERE staff_id=? LIMIT 1');
-    if ($cs) { $cs->bind_param('s',$staffId); $cs->execute(); $configured = ((int)($cs->get_result()->fetch_assoc()['permissions_configured'] ?? 0) === 1); $cs->close(); }
+    if ($cs) {
+        $cs->bind_param('s', $staffId);
+        $cs->execute();
+        $configured = ((int)($cs->get_result()->fetch_assoc()['permissions_configured'] ?? 0) === 1);
+        $cs->close();
+    }
     $rows = [];
     $s = $conn->prepare('SELECT permission_key FROM staff_permissions WHERE staff_id=? ORDER BY permission_key');
     if ($s) {
-        $s->bind_param('s', $staffId); $s->execute(); $r=$s->get_result();
-        while ($x=$r->fetch_assoc()) $rows[]=(string)$x['permission_key'];
+        $s->bind_param('s', $staffId);
+        $s->execute();
+        $r = $s->get_result();
+        while ($x = $r->fetch_assoc()) $rows[] = (string)$x['permission_key'];
         $s->close();
     }
-    // Backward compatibility: only staff accounts that have never had a
-    // custom permission set keep legacy full module access. Once an admin
-    // saves permissions, an empty set must remain empty.
     if ($configured) return array_values(array_intersect($rows, array_keys(staff_permission_catalog())));
     return legacy_staff_permissions();
 }
@@ -214,8 +320,6 @@ function has_permission($permission, $staffId = null) {
         return strtolower((string)($_SESSION['staff_role'] ?? '')) === 'admin';
     }
     if ((string)$permission === 'backup') {
-        // Any authenticated Staff/Admin may download a backup. The restore.php
-        // endpoint independently enforces require_admin().
         return !empty($_SESSION['staff_id']);
     }
     if (strtolower((string)($_SESSION['staff_role'] ?? '')) === 'admin') return true;
@@ -234,30 +338,44 @@ function save_staff_permissions($staffId, $permissions) {
     ensure_staff_permissions_table();
     $staffId = trim((string)$staffId);
     $allowed = array_keys(staff_permission_catalog());
-    $permissions = is_array($permissions) ? array_values(array_intersect(array_map('strval',$permissions), $allowed)) : [];
+    $permissions = is_array($permissions) ? array_values(array_intersect(array_map('strval', $permissions), $allowed)) : [];
     $conn->begin_transaction();
     try {
-        $d=$conn->prepare('DELETE FROM staff_permissions WHERE staff_id=?');
+        $d = $conn->prepare('DELETE FROM staff_permissions WHERE staff_id=?');
         if (!$d) throw new Exception('Could not prepare permissions.');
-        $d->bind_param('s',$staffId); $d->execute(); $d->close();
+        $d->bind_param('s', $staffId);
+        $d->execute();
+        $d->close();
         if ($permissions) {
-            $i=$conn->prepare('INSERT INTO staff_permissions(staff_id,permission_key) VALUES(?,?)');
+            $i = $conn->prepare('INSERT INTO staff_permissions(staff_id,permission_key) VALUES(?,?)');
             if (!$i) throw new Exception('Could not prepare permission insert.');
-            foreach($permissions as $p){ $i->bind_param('ss',$staffId,$p); $i->execute(); }
+            foreach ($permissions as $p) {
+                $i->bind_param('ss', $staffId, $p);
+                $i->execute();
+            }
             $i->close();
         }
-        $u=$conn->prepare('UPDATE staff SET permissions_configured=1 WHERE staff_id=?');
+        $u = $conn->prepare('UPDATE staff SET permissions_configured=1 WHERE staff_id=?');
         if (!$u) throw new Exception('Could not mark permissions as configured.');
-        $u->bind_param('s',$staffId); $u->execute(); $u->close();
+        $u->bind_param('s', $staffId);
+        $u->execute();
+        $u->close();
         $conn->commit();
         return true;
-    } catch(Throwable $e) { $conn->rollback(); return false; }
+    } catch (Throwable $e) {
+        $conn->rollback();
+        return false;
+    }
 }
 
 function get_setting($key, $default='') {
     global $conn;
-    $s=$conn->prepare('SELECT setting_value FROM library_settings WHERE setting_key=? LIMIT 1');
+    $s = $conn->prepare('SELECT setting_value FROM library_settings WHERE setting_key=? LIMIT 1');
     if (!$s) return $default;
-    $s->bind_param('s',$key); $s->execute(); $r=$s->get_result(); $v=$r->fetch_assoc()['setting_value'] ?? null; $s->close();
+    $s->bind_param('s', $key);
+    $s->execute();
+    $r = $s->get_result();
+    $v = $r->fetch_assoc()['setting_value'] ?? null;
+    $s->close();
     return ($v === null || $v === '') ? $default : $v;
 }
