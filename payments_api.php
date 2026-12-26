@@ -1,13 +1,9 @@
 <?php
 
-/* Start buffering before loading any dependency so PHP warnings/notices or
- * accidental whitespace can never corrupt the JSON API response. */
 ob_start();
 
 require_once __DIR__ . '/security.php';
 
-/* Payment endpoint response helper.  Invalid UTF-8 from an old DB record is
- * replaced instead of making json_encode() return false/empty output. */
 function payment_json_out($ok, $message = '', $extra = [], $status = 200) {
     if ($ok && isset($GLOBALS['conn']) && is_object($GLOBALS['conn']) && method_exists($GLOBALS['conn'], 'syncNow')) {
         try { $GLOBALS['conn']->syncNow(); }
@@ -33,139 +29,101 @@ header("Content-Type: application/json; charset=utf-8");
 
 require_once __DIR__ . "/db.php";
 
-
-/*
-|--------------------------------------------------------------------------
-| LOGIN CHECK
-|--------------------------------------------------------------------------
-*/
-
 if (!isset($_SESSION["staff_id"])) {
-
     http_response_code(401);
-
     echo json_encode([
         "success" => false,
         "message" => "Please login first."
     ]);
-
     exit;
 }
-
 
 if (empty($_SESSION['_payments_schema_ready'])) {
-/*
-|--------------------------------------------------------------------------
-| CREATE PAYMENTS TABLE
-|--------------------------------------------------------------------------
-*/
+    $createTable = "
+    CREATE TABLE IF NOT EXISTS payments (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        receipt_no VARCHAR(50) NOT NULL,
+        member_id INT UNSIGNED NOT NULL,
+        member_code VARCHAR(50) NOT NULL,
+        amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+        fee_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+        additional_charges DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+        payment_type VARCHAR(20) NOT NULL DEFAULT 'Full',
+        payment_date DATE NOT NULL,
+        payment_method VARCHAR(30) NOT NULL DEFAULT 'Cash',
+        plan VARCHAR(100) DEFAULT NULL,
+        notes TEXT DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY unique_receipt_no (receipt_no),
+        KEY idx_member_id (member_id),
+        KEY idx_member_code (member_code)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    ";
 
-$createTable = "
-CREATE TABLE IF NOT EXISTS payments (
-    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-    receipt_no VARCHAR(50) NOT NULL,
-    member_id INT UNSIGNED NOT NULL,
-    member_code VARCHAR(50) NOT NULL,
-    amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-    fee_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-    additional_charges DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-    payment_type VARCHAR(20) NOT NULL DEFAULT 'Full',
-    payment_date DATE NOT NULL,
-    payment_method VARCHAR(30) NOT NULL DEFAULT 'Cash',
-    plan VARCHAR(100) DEFAULT NULL,
-    notes TEXT DEFAULT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id),
-    UNIQUE KEY unique_receipt_no (receipt_no),
-    KEY idx_member_id (member_id),
-    KEY idx_member_code (member_code)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-";
-
-
-if (!$conn->query($createTable)) {
-
-    echo json_encode([
-        "success" => false,
-        "message" => "Payments table create error: " . $conn->error
-    ]);
-
-    exit;
-}
-
-/* Add split-payment fields to older installations without deleting existing data. */
-$paymentColumns = [
-    "fee_amount" => "DECIMAL(10,2) NOT NULL DEFAULT 0.00",
-    "additional_charges" => "DECIMAL(10,2) NOT NULL DEFAULT 0.00",
-    "payment_type" => "VARCHAR(20) NOT NULL DEFAULT 'Full'"
-];
-foreach ($paymentColumns as $column => $definition) {
-    $check = $conn->query("SHOW COLUMNS FROM payments LIKE '" . $conn->real_escape_string($column) . "'");
-    if ($check && $check->num_rows === 0) {
-        $conn->query("ALTER TABLE payments ADD COLUMN $column $definition");
+    if (!$conn->query($createTable)) {
+        echo json_encode([
+            "success" => false,
+            "message" => "Payments table create error: " . $conn->error
+        ]);
+        exit;
     }
+
+    $paymentColumns = [
+        "fee_amount" => "DECIMAL(10,2) NOT NULL DEFAULT 0.00",
+        "additional_charges" => "DECIMAL(10,2) NOT NULL DEFAULT 0.00",
+        "payment_type" => "VARCHAR(20) NOT NULL DEFAULT 'Full'"
+    ];
+    foreach ($paymentColumns as $column => $definition) {
+        $check = $conn->query("SHOW COLUMNS FROM payments LIKE '" . $conn->real_escape_string($column) . "'");
+        if ($check && $check->num_rows === 0) {
+            $conn->query("ALTER TABLE payments ADD COLUMN $column $definition");
+        }
+    }
+    $conn->query("UPDATE payments SET fee_amount = amount WHERE fee_amount = 0 AND amount > 0");
+    $_SESSION['_payments_schema_ready'] = 1;
 }
-$conn->query("UPDATE payments SET fee_amount = amount WHERE fee_amount = 0 AND amount > 0");
-
-
-
-    $_SESSION['_payments_schema_ready']=1;
-}
-
-/*
-|--------------------------------------------------------------------------
-| ACTION
-|--------------------------------------------------------------------------
-*/
-
 
 if (empty($_SESSION['_fee_settings_ready'])) {
-/*
-|--------------------------------------------------------------------------
-| FEE SETTINGS TABLE
-|--------------------------------------------------------------------------
-*/
+    $settingsTable = "
+    CREATE TABLE IF NOT EXISTS fee_settings (
+        setting_key VARCHAR(50) NOT NULL PRIMARY KEY,
+        setting_value DECIMAL(10,2) NOT NULL DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    ";
 
-$settingsTable = "
-CREATE TABLE IF NOT EXISTS fee_settings (
-    setting_key VARCHAR(50) NOT NULL PRIMARY KEY,
-    setting_value DECIMAL(10,2) NOT NULL DEFAULT 0
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-";
-
-if (!$conn->query($settingsTable)) {
-    echo json_encode([
-        "success" => false,
-        "message" => "Fee settings table error: " . $conn->error
-    ]);
-    exit;
-}
-
-$defaults = [
-    "half_day_one" => 600,
-    "half_day_three" => 1710,
-    "half_day_six" => 3240,
-    "half_reserved_one" => 800,
-    "half_reserved_three" => 2280,
-    "half_reserved_six" => 4320,
-    "full_day_one" => 1100,
-    "full_day_three" => 3135,
-    "full_day_six" => 5940,
-    "full_reserved_one" => 1300,
-    "full_reserved_three" => 3705,
-    "full_reserved_six" => 7020
-];
-
-$insertSetting = $conn->prepare("INSERT IGNORE INTO fee_settings(setting_key,setting_value) VALUES(?,?)");
-if ($insertSetting) {
-    foreach ($defaults as $key => $value) {
-        $insertSetting->bind_param("sd", $key, $value);
-        $insertSetting->execute();
+    if (!$conn->query($settingsTable)) {
+        echo json_encode([
+            "success" => false,
+            "message" => "Fee settings table error: " . $conn->error
+        ]);
+        exit;
     }
-    $insertSetting->close();
-}
 
-    $_SESSION['_fee_settings_ready']=1;
+    $defaults = [
+        "half_day_one" => 600,
+        "half_day_three" => 1710,
+        "half_day_six" => 3240,
+        "half_reserved_one" => 800,
+        "half_reserved_three" => 2280,
+        "half_reserved_six" => 4320,
+        "full_day_one" => 1100,
+        "full_day_three" => 3135,
+        "full_day_six" => 5940,
+        "full_reserved_one" => 1300,
+        "full_reserved_three" => 3705,
+        "full_reserved_six" => 7020
+    ];
+
+    $insertSetting = $conn->prepare("INSERT IGNORE INTO fee_settings(setting_key,setting_value) VALUES(?,?)");
+    if ($insertSetting) {
+        foreach ($defaults as $key => $value) {
+            $insertSetting->bind_param("sd", $key, $value);
+            $insertSetting->execute();
+        }
+        $insertSetting->close();
+    }
+    $_SESSION['_fee_settings_ready'] = 1;
 }
 
 $action = $_GET["action"] ?? "";
@@ -173,25 +131,6 @@ $action = $_GET["action"] ?? "";
 if (in_array($action, ['fee_settings','save_fee_settings','monthly_income','dues','list','add','get','edit_due','delete'], true)) require_permission('fees');
 verify_state_change();
 require_csrf();
-
-
-/*
-|--------------------------------------------------------------------------
-| LIST ALL PAYMENTS
-|--------------------------------------------------------------------------
-|
-| URL:
-| payments_api.php?action=list
-|
-|--------------------------------------------------------------------------
-*/
-
-
-/*
-|--------------------------------------------------------------------------
-| GET FEE SETTINGS
-|--------------------------------------------------------------------------
-*/
 
 if ($action === "fee_settings") {
     $rows = [];
@@ -230,13 +169,8 @@ if ($action === "fee_settings") {
     exit;
 }
 
-/*
-|--------------------------------------------------------------------------
-| SAVE FEE SETTINGS
-|--------------------------------------------------------------------------
-*/
-
-if ($action === "save_fee_settings" && $_SERVER["REQUEST_METHOD"] === "POST") { require_admin();
+if ($action === "save_fee_settings" && $_SERVER["REQUEST_METHOD"] === "POST") {
+    require_admin();
     $raw = $_POST["settings"] ?? "";
     $settings = json_decode($raw, true);
 
@@ -265,12 +199,6 @@ if ($action === "save_fee_settings" && $_SERVER["REQUEST_METHOD"] === "POST") { 
     payment_json_out(true, "Fee settings saved successfully.");
 }
 
-/*
-|--------------------------------------------------------------------------
-| MONTHLY INCOME - DATE WISE
-|--------------------------------------------------------------------------
-*/
-
 if ($action === "monthly_income") {
     $month = trim($_GET["month"] ?? date("Y-m"));
     if (!preg_match('/^\d{4}-\d{2}$/', $month)) {
@@ -280,7 +208,6 @@ if ($action === "monthly_income") {
     $start = $month . "-01";
     $end = date("Y-m-t", strtotime($start));
 
-    /* Daily summary + member-wise payment details for the calendar. */
     $stmt = $conn->prepare("SELECT p.id,p.payment_date,p.amount,p.receipt_no,p.payment_method,p.payment_type,p.member_id,p.member_code,COALESCE(NULLIF(TRIM(m.name),''),p.member_code) AS member_name FROM payments p LEFT JOIN members m ON m.id=p.member_id WHERE p.payment_date BETWEEN ? AND ? ORDER BY p.payment_date DESC,p.id DESC");
     $stmt->bind_param("ss", $start, $end);
     $stmt->execute();
@@ -323,22 +250,7 @@ if ($action === "monthly_income") {
     echo json_encode(["success"=>true,"month"=>$month,"days"=>$days,"total_income"=>$total,"total_transactions"=>$transactions]);
     exit;
 }
-
-/*
-|--------------------------------------------------------------------------
-| DUE FEE MEMBERS
-|--------------------------------------------------------------------------
-| Members whose validity date has arrived/passed are shown as due.
-| The displayed amount is an estimated next-period amount based on plan.
-|--------------------------------------------------------------------------
-*/
-
 if ($action === "dues") {
-    /*
-    | Show members with an explicit Pending fee first. This means a newly
-    | registered member appears in Due Fee Members immediately, even when
-    | their membership validity date is still active.
-    */
     $sql = "
         SELECT
             m.id,
@@ -397,6 +309,8 @@ if ($action === "dues") {
     $totalDue = 0;
 
     while ($row = $result->fetch_assoc()) {
+        $row["phone"] = ar_decrypt_phone((string)($row["phone"] ?? ""));
+
         if ($row["due_fee_id"] !== null) {
             $amount = (float)$row["pending_amount"];
             $row["due_date"] = $row["fee_due_date"];
@@ -406,9 +320,6 @@ if ($action === "dues") {
             $isFull = strpos($shift, "full day") !== false;
             $isReserved = strpos($shift, "reserved") !== false;
 
-            // New members without a Pending fee record must still get the
-            // correct plan amount. Previously this always used the 1-month
-            // rate, so a 3-month Full Day member showed ₹1100 instead of ₹3135.
             $duration = 1;
             if (strpos($plan, "6 month") !== false || strpos($plan, "6 months") !== false) {
                 $duration = 6;
@@ -445,17 +356,9 @@ if ($action === "dues") {
 }
 
 if ($action === "list") {
-
     $memberId = intval($_GET["member_id"] ?? 0);
 
-
-    /*
-    | If member_id is supplied,
-    | show only that member's payments.
-    */
-
     if ($memberId > 0) {
-
         $stmt = $conn->prepare("
             SELECT
                 p.id,
@@ -482,18 +385,8 @@ if ($action === "list") {
             WHERE p.member_id = ?
             ORDER BY p.id DESC
         ");
-
-        $stmt->bind_param(
-            "i",
-            $memberId
-        );
-
+        $stmt->bind_param("i", $memberId);
     } else {
-
-        /*
-        | Otherwise show all payments.
-        */
-
         $stmt = $conn->prepare("
             SELECT
                 p.id,
@@ -521,70 +414,37 @@ if ($action === "list") {
         ");
     }
 
-
     if (!$stmt->execute()) {
-
         echo json_encode([
             "success" => false,
             "message" => "Could not load payments: " . $stmt->error
         ]);
-
         exit;
     }
 
-
     $result = $stmt->get_result();
-
     $payments = [];
-
     $totalPaid = 0;
 
-
     while ($row = $result->fetch_assoc()) {
-
+        $row["phone"] = ar_decrypt_phone((string)($row["phone"] ?? ""));
         $row["amount"] = (float)$row["amount"];
         $row["fee_amount"] = (float)($row["fee_amount"] ?? $row["amount"]);
         $row["additional_charges"] = (float)($row["additional_charges"] ?? 0);
         $row["balance_due"] = (float)($row["balance_due"] ?? 0);
 
         $totalPaid += $row["amount"];
-
         $payments[] = $row;
     }
-
 
     echo json_encode([
         "success" => true,
         "payments" => $payments,
         "total_paid" => $totalPaid
     ]);
-
     exit;
 }
-
-
-/*
-|--------------------------------------------------------------------------
-| ADD PAYMENT
-|--------------------------------------------------------------------------
-|
-| POST:
-| member_id
-| amount
-| payment_date
-| payment_method
-| plan
-| notes
-|
-|--------------------------------------------------------------------------
-*/
-
 if ($action === "add") {
-    /*
-     * Record the payment and update the fee ledger as one transaction.
-     * Every database write is checked so a failed ledger update cannot leave
-     * the UI thinking a payment was collected when it was not.
-     */
     $memberInput = trim((string)($_POST["member_id"] ?? ""));
     $memberId = ctype_digit($memberInput) ? (int)$memberInput : 0;
     $memberCodeInput = $memberInput;
@@ -651,7 +511,6 @@ if ($action === "add") {
         $paymentId = (int)$stmt->insert_id;
         $stmt->close();
 
-        /* Apply the fee portion to the oldest pending balance. */
         $pendingStmt = $conn->prepare("SELECT id, amount FROM member_fees WHERE member_id = ? AND status = 'Pending' ORDER BY due_date ASC, id ASC LIMIT 1 FOR UPDATE");
         if (!$pendingStmt) throw new Exception("Due query error: " . $conn->error);
         $pendingStmt->bind_param("i", $memberId);
@@ -680,7 +539,6 @@ if ($action === "add") {
                 $updateDue->close();
             }
         } else {
-            /* No pending balance existed: add the paid history row. */
             $syncPaid = $conn->prepare("INSERT INTO member_fees (member_id, receipt_no, amount, payment_date, due_date, payment_method, status, remarks) VALUES (?, ?, ?, ?, NULL, ?, 'Paid', ?)");
             if (!$syncPaid) throw new Exception("Could not prepare fee history: " . $conn->error);
             $syncRemark = $notes !== "" ? $notes : ($paymentType === "Split" ? "Split fee payment" : "Fee payment");
@@ -688,12 +546,6 @@ if ($action === "add") {
             if (!$syncPaid->execute()) throw new Exception("Could not save fee history: " . $syncPaid->error);
             $syncPaid->close();
 
-            /*
-             * No pending row existed before this payment. Work out the member's
-             * actual fee from the saved plan + shift and create only the
-             * remaining balance. This must not depend on the Payment Type
-             * dropdown: entering ₹500 against a ₹1100 fee must leave ₹600 Due.
-             */
             $planText = strtolower(trim($plan));
             $shiftText = strtolower(trim((string)($member["shift"] ?? $_POST["shift"] ?? "")));
             $duration = 1;
@@ -757,34 +609,15 @@ if ($action === "add") {
     }
 }
 
-/*
-|--------------------------------------------------------------------------
-| GET SINGLE PAYMENT
-|--------------------------------------------------------------------------
-|
-| URL:
-| payments_api.php?action=get&id=1
-|
-|--------------------------------------------------------------------------
-*/
-
 if ($action === "get") {
-
-    $id = intval(
-        $_GET["id"] ?? 0
-    );
-
-
+    $id = intval($_GET["id"] ?? 0);
     if ($id <= 0) {
-
         echo json_encode([
             "success" => false,
             "message" => "Invalid payment ID."
         ]);
-
         exit;
     }
-
 
     $stmt = $conn->prepare("
         SELECT
@@ -798,82 +631,48 @@ if ($action === "get") {
             p.plan,
             p.notes,
             p.created_at,
-
             m.name AS member_name,
             m.phone AS member_phone,
             m.email AS member_email,
             m.address AS member_address
-
         FROM payments p
-
-        LEFT JOIN members m
-            ON m.id = p.member_id
-
+        LEFT JOIN members m ON m.id = p.member_id
         WHERE p.id = ?
-
         LIMIT 1
     ");
 
-
     if (!$stmt) {
-
         echo json_encode([
             "success" => false,
             "message" => "Payment query error: " . $conn->error
         ]);
-
         exit;
     }
 
-
-    $stmt->bind_param(
-        "i",
-        $id
-    );
-
+    $stmt->bind_param("i", $id);
     $stmt->execute();
-
-    $result =
-        $stmt->get_result();
-
+    $result = $stmt->get_result();
 
     if ($result->num_rows === 0) {
-
         echo json_encode([
             "success" => false,
             "message" => "Payment not found."
         ]);
-
         exit;
     }
 
-
-    $payment =
-        $result->fetch_assoc();
-
+    $payment = $result->fetch_assoc();
+    $payment["member_phone"] = ar_decrypt_phone((string)($payment["member_phone"] ?? ""));
 
     echo json_encode([
         "success" => true,
         "payment" => $payment
     ]);
-
     exit;
 }
 
-
-/*
-|--------------------------------------------------------------------------
-| EDIT DUE FEE
-|--------------------------------------------------------------------------
-|
-| Staff with Fees & Payments permission (and admins) can correct an existing Pending due amount/date. If a member is
-| overdue but has no explicit member_fees Pending row yet, editing the due
-| creates one so the corrected amount becomes the source of truth.
-|
-| URL: payments_api.php?action=edit_due
-|--------------------------------------------------------------------------
-*/
-if ($action === "edit_due" && $_SERVER["REQUEST_METHOD"] === "POST") { require_permission('fees');
+if ($action === "edit_due" && $_SERVER["REQUEST_METHOD"] === "POST") {
+    require_permission('fees');
     $memberId = intval($_POST["member_id"] ?? 0);
     $dueFeeId = intval($_POST["due_fee_id"] ?? 0);
     $amountRaw = trim((string)($_POST["amount"] ?? ""));
@@ -967,19 +766,8 @@ if ($action === "edit_due" && $_SERVER["REQUEST_METHOD"] === "POST") { require_p
     exit;
 }
 
-
-/*
-|--------------------------------------------------------------------------
-| DELETE PAYMENT
-|--------------------------------------------------------------------------
-|
-| URL:
-| payments_api.php?action=delete
-|
-|--------------------------------------------------------------------------
-*/
-
-if ($action === "delete") { require_admin();
+if ($action === "delete") {
+    require_admin();
 
     $id = intval($_POST["id"] ?? 0);
     if ($id <= 0) {
@@ -987,21 +775,16 @@ if ($action === "delete") { require_admin();
         exit;
     }
 
-    /*
-     * Deleting a payment must also reverse the fee-ledger effect created when
-     * that payment was recorded.  A payment can either:
-     *   1) consume/reduce an existing Pending member_fees row, or
-     *   2) create a new Pending row for a split payment when no due existed.
-     *
-     * The add-payment flow also creates one Paid history row using the same
-     * receipt number.  We therefore restore the oldest receipt-linked row
-     * when it represents the pre-existing due, and remove the newer history
-     * row(s).  This keeps Due Fees and member fee history in sync.
-     */
     $conn->begin_transaction();
 
     try {
-        $paymentStmt = $conn->prepare("\n            SELECT id, receipt_no, member_id, amount, fee_amount, additional_charges, payment_type, payment_date\n            FROM payments\n            WHERE id = ?\n            LIMIT 1\n            FOR UPDATE\n        ");
+        $paymentStmt = $conn->prepare("
+            SELECT id, receipt_no, member_id, amount, fee_amount, additional_charges, payment_type, payment_date
+            FROM payments
+            WHERE id = ?
+            LIMIT 1
+            FOR UPDATE
+        ");
         if (!$paymentStmt) throw new Exception("Payment query error: " . $conn->error);
         $paymentStmt->bind_param("i", $id);
         if (!$paymentStmt->execute()) throw new Exception("Could not load payment: " . $paymentStmt->error);
@@ -1017,10 +800,15 @@ if ($action === "delete") { require_admin();
         $feeAmount = (float)($payment['fee_amount'] ?? $payment['amount'] ?? 0);
         $paymentType = (string)($payment['payment_type'] ?? 'Full');
 
-        /* Lock all receipt-linked ledger rows before deciding what to restore. */
         $ledgerRows = [];
         if ($receiptNo !== '') {
-            $ledgerStmt = $conn->prepare("\n                SELECT id, member_id, receipt_no, amount, payment_date, due_date, payment_method, status, remarks, created_at\n                FROM member_fees\n                WHERE receipt_no = ?\n                ORDER BY id ASC\n                FOR UPDATE\n            ");
+            $ledgerStmt = $conn->prepare("
+                SELECT id, member_id, receipt_no, amount, payment_date, due_date, payment_method, status, remarks, created_at
+                FROM member_fees
+                WHERE receipt_no = ?
+                ORDER BY id ASC
+                FOR UPDATE
+            ");
             if (!$ledgerStmt) throw new Exception("Fee ledger query error: " . $conn->error);
             $ledgerStmt->bind_param("s", $receiptNo);
             if (!$ledgerStmt->execute()) throw new Exception("Could not load fee ledger: " . $ledgerStmt->error);
@@ -1029,14 +817,18 @@ if ($action === "delete") { require_admin();
             $ledgerStmt->close();
         }
 
-        /*
-         * Rows with NULL receipt_no are created only as split-payment pending
-         * balances.  They belong to the deleted payment when their member and
-         * timing/remarks indicate they were created by the split flow.
-         */
         $nullReceiptPendingIds = [];
         if (strcasecmp($paymentType, 'Split') === 0) {
-            $pendingStmt = $conn->prepare("\n                SELECT id, amount, payment_date, due_date, remarks\n                FROM member_fees\n                WHERE member_id = ? AND receipt_no IS NULL AND status = 'Pending'\n                  AND payment_date = ?\n                  AND remarks LIKE 'Created from split payment; remaining due:%'\n                ORDER BY id DESC\n                LIMIT 5\n                FOR UPDATE\n            ");
+            $pendingStmt = $conn->prepare("
+                SELECT id, amount, payment_date, due_date, remarks
+                FROM member_fees
+                WHERE member_id = ? AND receipt_no IS NULL AND status = 'Pending'
+                  AND payment_date = ?
+                  AND remarks LIKE 'Created from split payment; remaining due:%'
+                ORDER BY id DESC
+                LIMIT 5
+                FOR UPDATE
+            ");
             if ($pendingStmt) {
                 $pendingStmt->bind_param("is", $memberId, $payment['payment_date']);
                 $pendingStmt->execute();
@@ -1046,12 +838,6 @@ if ($action === "delete") { require_admin();
             }
         }
 
-        /*
-         * If the receipt is linked to multiple rows, the oldest row is the
-         * pre-existing due that was modified by the payment flow; newer rows
-         * are the newly inserted Paid history entry. Restore the old row by
-         * adding the actual fee amount back to its balance.
-         */
         $restoreId = 0;
         if (count($ledgerRows) >= 2) {
             $restoreId = (int)$ledgerRows[0]['id'];
@@ -1059,21 +845,24 @@ if ($action === "delete") { require_admin();
             $wasFullyPaid = (strcasecmp((string)$ledgerRows[0]['status'], 'Paid') === 0);
             $restoredAmount = $wasFullyPaid ? $originalLedgerAmount : round($originalLedgerAmount + $feeAmount, 2);
 
-            $restoreStmt = $conn->prepare("\n                UPDATE member_fees\n                SET amount = ?, status = 'Pending', receipt_no = NULL, payment_date = ?, payment_method = 'Pending', remarks = ?\n                WHERE id = ?\n                LIMIT 1\n            ");
+            $restoreStmt = $conn->prepare("
+                UPDATE member_fees
+                SET amount = ?, status = 'Pending', receipt_no = NULL, payment_date = ?, payment_method = 'Pending', remarks = ?
+                WHERE id = ?
+                LIMIT 1
+            ");
             if (!$restoreStmt) throw new Exception("Could not prepare due restoration: " . $conn->error);
             $restoreRemark = 'Restored after deletion of payment ' . $receiptNo . '; amount due restored.';
             $restoreStmt->bind_param("dssi", $restoredAmount, $payment['payment_date'], $restoreRemark, $restoreId);
             if (!$restoreStmt->execute()) throw new Exception("Could not restore due fee: " . $restoreStmt->error);
             $restoreStmt->close();
 
-            /* Remove every other ledger row carrying this receipt. */
             $deleteLedger = $conn->prepare("DELETE FROM member_fees WHERE receipt_no = ?");
             if (!$deleteLedger) throw new Exception("Could not prepare fee-history cleanup: " . $conn->error);
             $deleteLedger->bind_param("s", $receiptNo);
             if (!$deleteLedger->execute()) throw new Exception("Could not remove linked fee history: " . $deleteLedger->error);
             $deleteLedger->close();
         } elseif (count($ledgerRows) === 1) {
-            /* No pre-existing due: this is a standalone paid history row. */
             $deleteLedger = $conn->prepare("DELETE FROM member_fees WHERE receipt_no = ?");
             if (!$deleteLedger) throw new Exception("Could not prepare fee-history cleanup: " . $conn->error);
             $deleteLedger->bind_param("s", $receiptNo);
@@ -1081,7 +870,6 @@ if ($action === "delete") { require_admin();
             $deleteLedger->close();
         }
 
-        /* Split payments with no previous due created a new NULL-receipt due. */
         if (!empty($nullReceiptPendingIds)) {
             $deletePending = $conn->prepare("DELETE FROM member_fees WHERE id = ? LIMIT 1");
             if (!$deletePending) throw new Exception("Could not prepare split-due cleanup: " . $conn->error);
@@ -1092,7 +880,6 @@ if ($action === "delete") { require_admin();
             $deletePending->close();
         }
 
-        /* Finally remove the main payment row. */
         $deletePayment = $conn->prepare("DELETE FROM payments WHERE id = ? LIMIT 1");
         if (!$deletePayment) throw new Exception("Payment delete query error: " . $conn->error);
         $deletePayment->bind_param("i", $id);
@@ -1120,16 +907,7 @@ if ($action === "delete") { require_admin();
     exit;
 }
 
-
-/*
-|--------------------------------------------------------------------------
-| INVALID ACTION
-|--------------------------------------------------------------------------
-*/
-
 echo json_encode([
     "success" => false,
     "message" => "Invalid payment API action."
 ]);
-
-?>
