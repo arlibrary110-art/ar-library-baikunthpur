@@ -228,7 +228,7 @@ window.openWhatsApp=function(phone,message){
  const raw=String(phone||'').replace(/\D/g,'');
  if(!raw){alert('This member does not have a phone number.');return;}
  const normalized=raw.length===10?'91'+raw:raw;
-window.open(['https:', '', 'wa.me', normalized].join('/') + '?text=' + encodeURIComponent(message || ''), '_blank', 'noopener');
+ window.open(['https:', '', 'wa.me', normalized].join('/') + '?text=' + encodeURIComponent(message || ''), '_blank', 'noopener');
 };
 window.whatsappFee=function(x){
  const name=x.name||x.member_name||x.member_code||'Member';
@@ -323,7 +323,7 @@ window.renderFeeRecords=function(){
     '<td style="padding:12px 9px">'+feeDate(x.payment_date)+'</td>'+
     '<td style="padding:12px 9px">'+feeMode(x.payment_method)+'</td>'+
     '<td style="padding:12px 9px">'+status+'</td>'+
-    '<td style="padding:12px 9px;white-space:nowrap"><a class="btn" target="_blank" href="receipt.php?id='+Number(x.id)+'&download=1" title="Download Receipt">🧾 Receipt</a> <button type="button" class="btn" onclick="whatsappFeeById('+Number(x.id)+')">💬 WhatsApp</button> <button type="button" class="btn" style="color:#b42318;border-color:#f2b8b5" onclick="deleteFeeRecord('+Number(x.id)+')" title="Delete Fee Record">🗑 Delete</button></td>'+
+    '<td style="padding:12px 9px;white-space:nowrap"><a class="btn" href="receipt.php?id='+Number(x.id)+'&download=1" title="Download PDF Receipt">🧾 Receipt</a> <button type="button" class="btn" onclick="whatsappFeeById('+Number(x.id)+')">💬 WhatsApp</button> <button type="button" class="btn" style="color:#b42318;border-color:#f2b8b5" onclick="deleteFeeRecord('+Number(x.id)+')" title="Delete Fee Record">🗑 Delete</button></td>'+
    '</tr>';
  }).join('');
  $('feeRecordTable').innerHTML='<div style="overflow:auto;-webkit-overflow-scrolling:touch">'+
@@ -399,7 +399,7 @@ function renderIncomeDate(date,days){
    '<td style="padding:11px 9px">'+money(p.amount)+'</td>'+
    '<td style="padding:11px 9px">'+feeMode(p.payment_method)+'</td>'+
    '<td style="padding:11px 9px">'+esc(p.payment_type||'Full')+'</td>'+
-   '<td style="padding:11px 9px"><a class="btn" target="_blank" href="receipt.php?id='+Number(p.id)+'">🧾 Receipt</a></td>'+
+   '<td style="padding:11px 9px"><a class="btn" href="receipt.php?id='+Number(p.id)+'&download=1" title="Download PDF Receipt">🧾 Receipt</a></td>'+
   '</tr>').join('');
  $('incomeDayResult').innerHTML=
    '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">'+
