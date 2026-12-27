@@ -99,69 +99,159 @@ function pdf_wrap_lines(string $text, int $maxChars = 76): array {
     return explode("\n", wordwrap($clean, $maxChars, "\n", true));
 }
 
-function pdf_prepare_jpeg_xobject(string $path, array $bgRgb): ?array {
-    if (!is_file($path) || !function_exists('imagecreatetruecolor')) return null;
-    $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-    $src = null;
-    if ($ext === 'webp' && function_exists('imagecreatefromwebp')) {
-        $src = @imagecreatefromwebp($path);
-    } elseif ($ext === 'png' && function_exists('imagecreatefrompng')) {
-        $src = @imagecreatefrompng($path);
-    } elseif (($ext === 'jpg' || $ext === 'jpeg') && function_exists('imagecreatefromjpeg')) {
-        $src = @imagecreatefromjpeg($path);
+/**
+ * Pure-PHP PNG & JPEG Parser for PDF XObject (works without PHP GD extension!)
+ */
+function pdf_parse_image_xobject(string $path): ?array {
+    if (!is_file($path)) return null;
+    $bin = @file_get_contents($path);
+    if (!is_string($bin) || strlen($bin) < 24) return null;
+
+    // 1. Check PNG signature
+    if (substr($bin, 0, 8) === "\x89PNG\r\n\x1a\n") {
+        $pos = 8;
+        $len = strlen($bin);
+        $w = 0; $h = 0; $bpc = 8; $ct = 0;
+        $idat = '';
+        while ($pos + 8 <= $len) {
+            $chunkLen = unpack('N', substr($bin, $pos, 4))[1];
+            $chunkType = substr($bin, $pos + 4, 4);
+            $chunkData = substr($bin, $pos + 8, $chunkLen);
+            $pos += 12 + $chunkLen;
+            if ($chunkType === 'IHDR' && strlen($chunkData) >= 13) {
+                $ihdr = unpack('Nw/Nh/Cbpc/Cct', $chunkData);
+                $w = (int)$ihdr['w'];
+                $h = (int)$ihdr['h'];
+                $bpc = (int)$ihdr['bpc'];
+                $ct = (int)$ihdr['ct'];
+            } elseif ($chunkType === 'IDAT') {
+                $idat .= $chunkData;
+            } elseif ($chunkType === 'IEND') {
+                break;
+            }
+        }
+        if ($w <= 0 || $h <= 0 || $idat === '') return null;
+
+        // If RGBA (ct=6) or Gray+Alpha (ct=4) and zlib is available, separate RGB & Alpha
+        if (($ct === 6 || $ct === 4) && function_exists('gzuncompress') && function_exists('gzcompress')) {
+            $raw = @gzuncompress($idat);
+            if ($raw !== false) {
+                $channels = ($ct === 6) ? 4 : 2;
+                $bpp = $channels;
+                $stride = $w * $bpp;
+                $rgb = '';
+                $alpha = '';
+                $prev = str_repeat("\x00", $stride);
+                $offset = 0;
+                for ($y = 0; $y < $h; $y++) {
+                    if ($offset >= strlen($raw)) break;
+                    $filter = ord($raw[$offset]);
+                    $line = substr($raw, $offset + 1, $stride);
+                    $offset += 1 + $stride;
+                    if (strlen($line) < $stride) break;
+                    $recon = '';
+                    for ($i = 0; $i < $stride; $i++) {
+                        $x = ord($line[$i]);
+                        $a = ($i >= $bpp) ? ord($recon[$i - $bpp]) : 0;
+                        $b = ord($prev[$i]);
+                        $c = ($i >= $bpp) ? ord($prev[$i - $bpp]) : 0;
+                        if ($filter === 1) $val = ($x + $a) & 0xFF;
+                        elseif ($filter === 2) $val = ($x + $b) & 0xFF;
+                        elseif ($filter === 3) $val = ($x + (($a + $b) >> 1)) & 0xFF;
+                        elseif ($filter === 4) {
+                            $p = $a + $b - $c;
+                            $pa = abs($p - $a); $pb = abs($p - $b); $pc = abs($p - $c);
+                            $pr = ($pa <= $pb && $pa <= $pc) ? $a : (($pb <= $pc) ? $b : $c);
+                            $val = ($x + $pr) & 0xFF;
+                        } else {
+                            $val = $x;
+                        }
+                        $recon .= chr($val);
+                    }
+                    $prev = $recon;
+                    if ($ct === 6) {
+                        for ($x = 0; $x < $w; $x++) {
+                            $p4 = $x * 4;
+                            $rgb .= $recon[$p4] . $recon[$p4 + 1] . $recon[$p4 + 2];
+                            $alpha .= $recon[$p4 + 3];
+                        }
+                    } else {
+                        for ($x = 0; $x < $w; $x++) {
+                            $p2 = $x * 2;
+                            $rgb .= $recon[$p2];
+                            $alpha .= $recon[$p2 + 1];
+                        }
+                    }
+                }
+                return [
+                    'type' => 'png_alpha',
+                    'width' => $w,
+                    'height' => $h,
+                    'bpc' => $bpc,
+                    'cs' => ($ct === 6 ? '/DeviceRGB' : '/DeviceGray'),
+                    'data' => gzcompress($rgb),
+                    'smask' => gzcompress($alpha),
+                ];
+            }
+        }
+
+        if ($ct === 2 || $ct === 0) {
+            return [
+                'type' => 'png_raw',
+                'width' => $w,
+                'height' => $h,
+                'bpc' => $bpc,
+                'cs' => ($ct === 2 ? '/DeviceRGB' : '/DeviceGray'),
+                'colors' => ($ct === 2 ? 3 : 1),
+                'data' => $idat,
+            ];
+        }
     }
-    if (!$src) return null;
 
-    $w = imagesx($src);
-    $h = imagesy($src);
-    if ($w <= 0 || $h <= 0) {
-        imagedestroy($src);
-        return null;
+    // 2. Check JPEG signature
+    if (substr($bin, 0, 2) === "\xFF\xD8") {
+        $info = @getimagesizefromstring($bin);
+        if ($info && $info[0] > 0 && $info[1] > 0) {
+            return [
+                'type' => 'jpeg',
+                'width' => (int)$info[0],
+                'height' => (int)$info[1],
+                'data' => $bin,
+            ];
+        }
     }
-
-    $dst = imagecreatetruecolor($w, $h);
-    $bg = imagecolorallocate($dst, (int)$bgRgb[0], (int)$bgRgb[1], (int)$bgRgb[2]);
-    imagefill($dst, 0, 0, $bg);
-    imagecopy($dst, $src, 0, 0, 0, 0, $w, $h);
-    imagedestroy($src);
-
-    ob_start();
-    imagejpeg($dst, null, 92);
-    $jpegData = ob_get_clean();
-    imagedestroy($dst);
-
-    if (!is_string($jpegData) || $jpegData === '') return null;
-    return ['data' => $jpegData, 'width' => $w, 'height' => $h];
+    return null;
 }
 
-$logoImg = pdf_prepare_jpeg_xobject(__DIR__ . '/assets/ar-library-logo.webp', [38, 54, 92]);
-$sigImg = pdf_prepare_jpeg_xobject(__DIR__ . '/assets/abhimanyu-signature.png', [255, 255, 255]);
+$logoImg = pdf_parse_image_xobject(__DIR__ . '/assets/ar-library-logo.png')
+    ?? pdf_parse_image_xobject(__DIR__ . '/assets/ar-library-logo.jpg');
+$sigImg = pdf_parse_image_xobject(__DIR__ . '/assets/abhimanyu-signature.png');
 $ops = [];
 // Outer Card Border (A4: 595 x 842 pt)
 $ops[] = "0.85 0.87 0.92 RG 1.2 w 40 120 515 685 re S";
 
 // Header Banner
-$ops[] = "0.15 0.21 0.36 rg 40 682 515 123 re f";
+$ops[] = "0.15 0.21 0.36 rg 40 676 515 129 re f";
 
-// Centered Logo inside Header
+// Centered Logo inside Header (uses ar-library-logo.png/jpg if present, else golden AR emblem)
 if ($logoImg !== null) {
-    $logoSize = 46;
+    $logoSize = 52;
     $logoX = number_format(297.5 - ($logoSize / 2.0), 2, '.', '');
-    $logoY = 750;
+    $logoY = 746;
     $ops[] = "q {$logoSize} 0 0 {$logoSize} {$logoX} {$logoY} cm /ImLogo Do Q";
-    $titleY = 724;
-    $subY = 704;
 } else {
-    $titleY = 748;
-    $subY = 725;
+    // Golden circular emblem matching AR Library branding
+    $ops[] = "0.06 0.12 0.22 rg 0.85 0.68 0.28 RG 1.8 w";
+    $ops[] = "297.5 796 m 310.8 796 321.5 785.3 321.5 772 c 321.5 758.7 310.8 748 297.5 748 c 284.2 748 273.5 758.7 273.5 772 c 273.5 785.3 284.2 796 297.5 796 c B";
+    $ops[] = "0.93 0.76 0.34 rg BT /F2 16 Tf " . pdf_center_x('AR', 16.0, true) . " 766 Td (AR) Tj ET";
 }
 
 $titleText = strtoupper($libraryName);
 $subText = 'OFFICIAL FEE RECEIPT';
-$ops[] = "1 1 1 rg BT /F2 20 Tf " . pdf_center_x($titleText, 20.0, true) . " {$titleY} Td (" . pdf_ascii($titleText) . ") Tj ET";
-$ops[] = "0.85 0.90 1 rg BT /F1 10.5 Tf " . pdf_center_x($subText, 10.5, false) . " {$subY} Td (" . pdf_ascii($subText) . ") Tj ET";
+$ops[] = "1 1 1 rg BT /F2 20 Tf " . pdf_center_x($titleText, 20.0, true) . " 720 Td (" . pdf_ascii($titleText) . ") Tj ET";
+$ops[] = "0.85 0.90 1 rg BT /F1 10.5 Tf " . pdf_center_x($subText, 10.5, false) . " 700 Td (" . pdf_ascii($subText) . ") Tj ET";
 
-$y = 652;
+$y = 648;
 $rows = [
     ['Receipt No.', (string)($p['receipt_no'] ?? '-')],
     ['Payment Date', (string)($p['payment_date'] ?? '-')],
@@ -213,11 +303,11 @@ if (!empty($p['notes'])) {
 
 // Authorized Signature Image + Line (Bottom Right)
 if ($sigImg !== null) {
-    $sigH = 38.0;
+    $sigH = 40.0;
     $ratio = $sigImg['width'] / max(1, $sigImg['height']);
-    $sigW = min(135.0, max(60.0, $sigH * $ratio));
+    $sigW = min(140.0, max(65.0, $sigH * $ratio));
     $sigX = number_format(533.0 - $sigW - 4.0, 2, '.', '');
-    $sigY = 206;
+    $sigY = 205;
     $ops[] = "q " . number_format($sigW, 2, '.', '') . " 0 0 {$sigH} {$sigX} {$sigY} cm /ImSig Do Q";
 }
 $ops[] = "0.40 0.45 0.55 RG 0.8 w 395 203 m 533 203 l S";
@@ -239,7 +329,7 @@ foreach (array_slice($addrLines, 0, 2) as $al) {
 
 $stream = implode("\n", $ops);
 
-// Assemble valid PDF 1.4 binary structure with Image XObjects
+// Helper to append parsed Image XObject into PDF objects
 $xObjectEntries = [];
 $objects = [];
 $objects[1] = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
@@ -249,16 +339,25 @@ $objects[5] = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\n
 $objects[6] = "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n";
 
 $nextObjId = 7;
-if ($logoImg !== null) {
-    $logoObjId = $nextObjId++;
-    $xObjectEntries[] = "/ImLogo {$logoObjId} 0 R";
-    $objects[$logoObjId] = "{$logoObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$logoImg['width']} /Height {$logoImg['height']} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " . strlen($logoImg['data']) . " >>\nstream\n" . $logoImg['data'] . "\nendstream\nendobj\n";
-}
-if ($sigImg !== null) {
-    $sigObjId = $nextObjId++;
-    $xObjectEntries[] = "/ImSig {$sigObjId} 0 R";
-    $objects[$sigObjId] = "{$sigObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$sigImg['width']} /Height {$sigImg['height']} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " . strlen($sigImg['data']) . " >>\nstream\n" . $sigImg['data'] . "\nendstream\nendobj\n";
-}
+$attachPdfImage = static function (string $name, ?array $img) use (&$objects, &$xObjectEntries, &$nextObjId): void {
+    if ($img === null) return;
+    $imgId = $nextObjId++;
+    $xObjectEntries[] = "/{$name} {$imgId} 0 R";
+
+    if ($img['type'] === 'jpeg') {
+        $objects[$imgId] = "{$imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$img['width']} /Height {$img['height']} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " . strlen($img['data']) . " >>\nstream\n" . $img['data'] . "\nendstream\nendobj\n";
+    } elseif ($img['type'] === 'png_alpha') {
+        $maskId = $nextObjId++;
+        $objects[$maskId] = "{$maskId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$img['width']} /Height {$img['height']} /ColorSpace /DeviceGray /BitsPerComponent {$img['bpc']} /Filter /FlateDecode /Length " . strlen($img['smask']) . " >>\nstream\n" . $img['smask'] . "\nendstream\nendobj\n";
+        $objects[$imgId] = "{$imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$img['width']} /Height {$img['height']} /ColorSpace {$img['cs']} /BitsPerComponent {$img['bpc']} /SMask {$maskId} 0 R /Filter /FlateDecode /Length " . strlen($img['data']) . " >>\nstream\n" . $img['data'] . "\nendstream\nendobj\n";
+    } elseif ($img['type'] === 'png_raw') {
+        $dp = "<< /Predictor 15 /Colors {$img['colors']} /BitsPerComponent {$img['bpc']} /Columns {$img['width']} >>";
+        $objects[$imgId] = "{$imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width {$img['width']} /Height {$img['height']} /ColorSpace {$img['cs']} /BitsPerComponent {$img['bpc']} /Filter /FlateDecode /DecodeParms {$dp} /Length " . strlen($img['data']) . " >>\nstream\n" . $img['data'] . "\nendstream\nendobj\n";
+    }
+};
+
+$attachPdfImage('ImLogo', $logoImg);
+$attachPdfImage('ImSig', $sigImg);
 
 $xObjDict = !empty($xObjectEntries) ? ' /XObject << ' . implode(' ', $xObjectEntries) . ' >>' : '';
 $objects[3] = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >>{$xObjDict} >> >>\nendobj\n";
