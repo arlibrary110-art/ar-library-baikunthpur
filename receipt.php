@@ -5,8 +5,8 @@ require_permission('fees');
 
 $id = (int)($_GET['id'] ?? 0);
 
-$stmt = $conn->prepare(""
-    . "SELECT p.*, m.name, m.phone, m.email, m.address, m.shift, m.membership_plan,
+$stmt = $conn->prepare(
+    "SELECT p.*, m.name, m.phone, m.email, m.address, m.shift, m.membership_plan,
        (SELECT ms.seat_no FROM member_seats ms WHERE ms.member_id = m.id AND ms.status = 'Assigned' AND (ms.end_date IS NULL OR ms.end_date >= CURDATE()) ORDER BY ms.id DESC LIMIT 1) AS seat_no "
     . "FROM payments p "
     . "LEFT JOIN members m ON m.id = p.member_id "
@@ -29,18 +29,15 @@ if (!$p) {
     exit('Receipt not found.');
 }
 
+$p['phone'] = ar_decrypt_phone((string)($p['phone'] ?? ''));
+
 $amountPaid = (float)($p['amount'] ?? 0);
 $feeAmount = (float)($p['fee_amount'] ?? $amountPaid);
 $additionalCharges = (float)($p['additional_charges'] ?? 0);
-$downloadReceipt = isset($_GET['download']) && $_GET['download'] === '1';
 
-/*
- * Calculate the remaining fee after this payment.
- * Pending member_fees are the source of truth for split/partial dues.
- */
 $balanceDue = 0.0;
-$dueStmt = $conn->prepare(""
-    . "SELECT COALESCE(SUM(amount), 0) AS balance_due "
+$dueStmt = $conn->prepare(
+    "SELECT COALESCE(SUM(amount), 0) AS balance_due "
     . "FROM member_fees "
     . "WHERE member_id = ? AND status = 'Pending'"
 );
@@ -54,117 +51,135 @@ if ($dueStmt) {
     $dueStmt->close();
 }
 
-$esc = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
+$libraryName = (string)get_setting('library_name', 'AR LIBRARY');
+$libraryAddress = (string)get_setting('address', 'Ward No. 15, Sarkari Hospital ke Samane, Baikunthpur, Rewa, Madhya Pradesh - 486441');
+$libraryPhone = (string)get_setting('phone', '');
+$safeReceiptNo = preg_replace('/[^A-Za-z0-9_-]+/', '-', (string)($p['receipt_no'] ?? 'receipt'));
+$pdfFilename = 'AR-Library-Receipt-' . $safeReceiptNo . '.pdf';
 
-// Embed receipt images as data URIs so downloaded HTML receipts remain self-contained.
-// Relative asset paths do not work after the receipt file is downloaded to the user's device.
-function receipt_asset_data_uri(string $path, string $mime): string {
-    if (!is_file($path)) {
-        return '';
+function pdf_ascii(string $text): string {
+    $text = str_replace(['₹', '—', '–', '•'], ['Rs. ', '-', '-', '*'], $text);
+    $converted = @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $text);
+    if ($converted === false) {
+        $converted = preg_replace('/[^\x20-\x7E]/', '', $text);
     }
-    $data = @file_get_contents($path);
-    return $data !== false ? 'data:' . $mime . ';base64,' . base64_encode($data) : '';
+    return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $converted);
 }
-$logoDataUri = receipt_asset_data_uri(__DIR__ . '/assets/ar-library-logo.webp', 'image/webp');
-$signatureDataUri = receipt_asset_data_uri(__DIR__ . '/assets/abhimanyu-signature.png', 'image/png');
 
-// WhatsApp receipt message (opens WhatsApp with the receipt details pre-filled).
-$rawPhone = preg_replace('/\D+/', '', (string)($p['phone'] ?? ''));
-if (strlen($rawPhone) === 10) {
-    $rawPhone = '91' . $rawPhone;
+function pdf_wrap_lines(string $text, int $maxChars = 78): array {
+    $clean = trim(preg_replace('/\s+/', ' ', str_replace(['₹', '—', '–'], ['Rs. ', '-', '-'], $text)));
+    if ($clean === '') return [];
+    return explode("\n", wordwrap($clean, $maxChars, "\n", true));
 }
-$waMessage = "*AR LIBRARY — FEE RECEIPT*\n\n"
-    . "Receipt No.: " . ($p['receipt_no'] ?? '—') . "\n"
-    . "Member: " . ($p['member_code'] ?? '—') . " — " . ($p['name'] ?? '—') . "\n"
-    . "Date: " . ($p['payment_date'] ?? '—') . "\n"
-    . "Fee Paid: ₹" . number_format($feeAmount, 2) . "\n"
-    . ($additionalCharges > 0 ? "Additional Charges: ₹" . number_format($additionalCharges, 2) . "\n" : '')
-    . "*Total Amount Paid: ₹" . number_format($amountPaid, 2) . "*\n"
-    . "Balance Due: ₹" . number_format(max(0, $balanceDue), 2) . "\n\n"
-    . "Seat No.: " . ($p['seat_no'] ?? '—') . "\n\n"
-    . "Thank you for choosing AR Library.";
-$waUrl = $rawPhone !== '' ? 'https://wa.me/' . $rawPhone . '?text=' . rawurlencode($waMessage) : '';
 
-if ($downloadReceipt) {
-    $safeReceiptNo = preg_replace('/[^A-Za-z0-9_-]+/', '-', (string)($p['receipt_no'] ?? 'receipt'));
-    header('Content-Type: text/html; charset=utf-8');
-    header('Content-Disposition: attachment; filename="AR-Library-Receipt-' . $safeReceiptNo . '.html"');
-    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+$ops = [];
+// Outer Card Border (A4: 595 x 842 pt)
+$ops[] = "0.85 0.87 0.92 RG 1.2 w 40 160 515 640 re S";
+// Header Banner
+$ops[] = "0.15 0.21 0.36 rg 40 715 515 85 re f";
+$ops[] = "1 1 1 rg BT /F2 22 Tf 195 765 Td (" . pdf_ascii(strtoupper($libraryName)) . ") Tj ET";
+$ops[] = "0.85 0.90 1 rg BT /F1 11 Tf 245 742 Td (OFFICIAL FEE RECEIPT) Tj ET";
+
+$y = 685;
+$rows = [
+    ['Receipt No.', (string)($p['receipt_no'] ?? '-')],
+    ['Payment Date', (string)($p['payment_date'] ?? '-')],
+    ['Member ID & Name', (string)($p['member_code'] ?? '-') . ' - ' . (string)($p['name'] ?? '-')],
+    ['Mobile Number', (string)($p['phone'] ?: '-')],
+    ['Shift', (string)($p['shift'] ?? '-')],
+    ['Seat No.', (string)($p['seat_no'] ?? '-')],
+    ['Membership Plan', (string)($p['plan'] ?: ($p['membership_plan'] ?? '-'))],
+    ['Payment Method', (string)($p['payment_method'] ?? '-')],
+    ['Fee Paid', 'Rs. ' . number_format($feeAmount, 2)],
+];
+if ($additionalCharges > 0) {
+    $rows[] = ['Additional Charges', 'Rs. ' . number_format($additionalCharges, 2)];
 }
-?>
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Receipt <?= $esc($p['receipt_no']) ?></title>
-<style>
-*{box-sizing:border-box}
-body{font-family:Arial,sans-serif;background:#f4f6fb;color:#26365b;margin:0;padding:24px}
-.receipt{max-width:700px;margin:auto;background:#fff;padding:32px;border:1px solid #d8deec;border-radius:14px;box-shadow:0 12px 35px rgba(30,45,90,.10)}
-.head{text-align:center;border-bottom:2px solid #26365b;padding-bottom:18px;margin-bottom:10px}
-.head h1{margin:0;font-size:28px}
-.head p{margin:5px 0 0;color:#7d879f}
-.row{display:flex;justify-content:space-between;gap:20px;padding:10px 0;border-bottom:1px dashed #ccd2df}
-.row span{text-align:right;word-break:break-word}
-.amount{font-size:22px;font-weight:bold;color:#2f80ed}
-.balance{margin-top:18px;padding:16px;border-radius:10px;background:#fff4db;border:1px solid #efcf82;color:#8a5b00;display:flex;justify-content:space-between;gap:15px;font-size:18px;font-weight:800}
-.balance.clear{background:#e8f7ee;border-color:#a8dcbc;color:#27784e}
-.notes{margin-top:18px;padding:12px;background:#f7f8fc;border-radius:9px;color:#5e6982}
-.footer{margin-top:35px;text-align:center;color:#69748d;font-size:12px;line-height:1.6}
-.signature{margin-top:35px;text-align:right}.signature-label{font-weight:800;color:#26365b;margin-bottom:2px}.signature-img{display:block;width:190px;height:auto;max-height:72px;object-fit:contain;object-position:right center;margin:0 0 0 auto}
-.actions{text-align:center;margin:18px auto 0;display:flex;justify-content:center;gap:8px;flex-wrap:wrap}
-.btn{padding:10px 18px;border:0;border-radius:7px;cursor:pointer;background:#26365b;color:#fff;font-weight:800}
-.btn.secondary{background:#e1e6f2;color:#26365b}.btn.whatsapp{background:#25D366;color:#fff;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
-@media(max-width:560px){body{padding:10px}.receipt{padding:20px}.row{font-size:13px}.amount{font-size:19px}.balance{font-size:16px}}
-@media print{body{background:#fff;padding:0}.receipt{border:0;box-shadow:none;max-width:none;border-radius:0}.actions{display:none}}
-</style>
-</head>
-<body>
-<div class="receipt">
-    <div class="head">
-        <img src="<?= $logoDataUri ?: 'assets/ar-library-logo.webp' ?>" alt="AR Library logo" style="width:86px;height:86px;object-fit:contain;border-radius:16px">
-        <h1>AR LIBRARY</h1>
-        <p>Payment Receipt</p>
-    </div>
 
-    <div class="row"><b>Receipt No.</b><span><?= $esc($p['receipt_no']) ?></span></div>
-    <div class="row"><b>Date</b><span><?= $esc($p['payment_date']) ?></span></div>
-    <div class="row"><b>Member</b><span><?= $esc($p['member_code']) ?> — <?= $esc($p['name']) ?></span></div>
-    <div class="row"><b>Phone</b><span><?= $esc($p['phone'] ?? '—') ?></span></div>
-    <div class="row"><b>Shift</b><span><?= $esc($p['shift'] ?? '—') ?></span></div>
-    <div class="row"><b>Seat No.</b><span><?= $esc($p['seat_no'] ?? '—') ?></span></div>
-    <div class="row"><b>Plan</b><span><?= $esc($p['plan'] ?: ($p['membership_plan'] ?? '—')) ?></span></div>
-    <div class="row"><b>Payment Method</b><span><?= $esc($p['payment_method']) ?></span></div>
-    <div class="row"><b>Fee Paid</b><span>₹<?= number_format($feeAmount, 2) ?></span></div>
-    <?php if ($additionalCharges > 0): ?>
-        <div class="row"><b>Additional Charges</b><span>₹<?= number_format($additionalCharges, 2) ?></span></div>
-    <?php endif; ?>
-    <div class="row amount"><b>Total Amount Paid</b><span>₹<?= number_format($amountPaid, 2) ?></span></div>
+foreach ($rows as $row) {
+    $ops[] = "0.15 0.21 0.36 rg BT /F2 11 Tf 62 {$y} Td (" . pdf_ascii($row[0]) . ") Tj ET";
+    $ops[] = "0.20 0.25 0.35 rg BT /F1 11 Tf 250 {$y} Td (" . pdf_ascii($row[1]) . ") Tj ET";
+    $lineY = $y - 8;
+    $ops[] = "0.88 0.90 0.94 RG 0.6 w 62 {$lineY} m 533 {$lineY} l S";
+    $y -= 28;
+}
 
-    <div class="balance <?= $balanceDue <= 0.009 ? 'clear' : '' ?>">
-        <span><?= $balanceDue <= 0.009 ? 'Fee Balance' : 'Payment Remaining / Due' ?></span>
-        <span>₹<?= number_format(max(0, $balanceDue), 2) ?></span>
-    </div>
+// Total Amount Paid Highlight Box
+$y -= 6;
+$boxY = $y - 10;
+$ops[] = "0.93 0.96 1.00 rg 62 {$boxY} 471 32 re f";
+$ops[] = "0.18 0.50 0.93 rg BT /F2 13 Tf 74 {$y} Td (TOTAL AMOUNT PAID) Tj ET";
+$ops[] = "0.18 0.50 0.93 rg BT /F2 14 Tf 370 {$y} Td (Rs. " . pdf_ascii(number_format($amountPaid, 2)) . ") Tj ET";
 
-    <?php if (!empty($p['notes'])): ?>
-        <div class="notes"><b>Notes:</b> <?= $esc($p['notes']) ?></div>
-    <?php endif; ?>
+// Balance Due Highlight Box
+$y -= 44;
+$balBoxY = $y - 10;
+$isClear = ($balanceDue <= 0.009);
+if ($isClear) {
+    $ops[] = "0.91 0.97 0.93 rg 62 {$balBoxY} 471 32 re f";
+    $ops[] = "0.15 0.47 0.31 rg BT /F2 12 Tf 74 {$y} Td (FEE BALANCE) Tj ET";
+    $ops[] = "0.15 0.47 0.31 rg BT /F2 13 Tf 370 {$y} Td (Rs. 0.00 (PAID IN FULL)) Tj ET";
+} else {
+    $ops[] = "1.00 0.96 0.86 rg 62 {$balBoxY} 471 32 re f";
+    $ops[] = "0.54 0.36 0.00 rg BT /F2 12 Tf 74 {$y} Td (REMAINING / DUE BALANCE) Tj ET";
+    $ops[] = "0.54 0.36 0.00 rg BT /F2 13 Tf 370 {$y} Td (Rs. " . pdf_ascii(number_format(max(0, $balanceDue), 2)) . ") Tj ET";
+}
 
-    <div class="footer">
-        <?php if ($balanceDue <= 0.009): ?>
-            <b>Fee fully paid. Thank you!</b>
-        <?php else: ?>
-            <b>Remaining fee is due. Please clear the balance at the earliest.</b>
-        <?php endif; ?>
-        <br>
-        <?=htmlspecialchars((string)get_setting('library_name','AR LIBRARY'),ENT_QUOTES,'UTF-8')?> — <?=htmlspecialchars((string)get_setting('address','Ward No. 15, Sarkari Hospital ke Samane, Baikunthpur, Rewa, Madhya Pradesh - 486441'),ENT_QUOTES,'UTF-8')?><br>
-        <?=htmlspecialchars((string)get_setting('phone',''),ENT_QUOTES,'UTF-8')?>
-    </div>
+if (!empty($p['notes'])) {
+    $y -= 34;
+    $ops[] = "0.35 0.40 0.50 rg BT /F2 10 Tf 62 {$y} Td (Notes: ) Tj /F1 10 Tf (" . pdf_ascii(mb_substr((string)$p['notes'], 0, 85)) . ") Tj ET";
+}
 
-    <div class="signature"><div class="signature-label">Authorized Signature</div><img class="signature-img" src="<?= $signatureDataUri ?: 'assets/abhimanyu-signature.png' ?>" alt="Authorized signature"></div>
-</div>
+// Authorized Signature Line
+$ops[] = "0.40 0.45 0.55 RG 0.8 w 395 245 m 533 245 l S";
+$ops[] = "0.15 0.21 0.36 rg BT /F2 10 Tf 412 232 Td (Authorized Signature) Tj ET";
 
+// Footer
+$ops[] = "0.85 0.87 0.92 RG 0.8 w 62 212 m 533 212 l S";
+$footerStatus = $isClear
+    ? 'Fee fully paid. Thank you for choosing ' . $libraryName . '!'
+    : 'Remaining fee is due. Please clear the balance at the earliest.';
+$ops[] = "0.15 0.21 0.36 rg BT /F2 10 Tf 165 196 Td (" . pdf_ascii($footerStatus) . ") Tj ET";
 
-</body>
-</html>
+$addrLines = pdf_wrap_lines($libraryAddress . ($libraryPhone !== '' ? ' | Ph: ' . $libraryPhone : ''), 82);
+$fy = 181;
+foreach (array_slice($addrLines, 0, 2) as $al) {
+    $ops[] = "0.42 0.46 0.55 rg BT /F1 9 Tf 70 {$fy} Td (" . pdf_ascii($al) . ") Tj ET";
+    $fy -= 12;
+}
+
+$stream = implode("\n", $ops);
+
+// Assemble valid PDF 1.4 binary structure
+$objects = [];
+$objects[1] = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+$objects[2] = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+$objects[3] = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n";
+$objects[4] = "4 0 obj\n<< /Length " . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream\nendobj\n";
+$objects[5] = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+$objects[6] = "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n";
+
+$pdf = "%PDF-1.4\n";
+$offsets = [0];
+foreach ($objects as $idx => $obj) {
+    $offsets[$idx] = strlen($pdf);
+    $pdf .= $obj;
+}
+$xrefPos = strlen($pdf);
+$pdf .= "xref\n0 " . (count($objects) + 1) . "\n";
+$pdf .= "0000000000 65535 f \n";
+for ($i = 1; $i <= count($objects); $i++) {
+    $pdf .= sprintf("%010d 00000 n \n", $offsets[$i]);
+}
+$pdf .= "trailer\n<< /Size " . (count($objects) + 1) . " /Root 1 0 R >>\n";
+$pdf .= "startxref\n" . $xrefPos . "\n%%EOF";
+
+while (ob_get_level() > 0) {
+    @ob_end_clean();
+}
+header('Content-Type: application/pdf');
+header('Content-Disposition: attachment; filename="' . $pdfFilename . '"');
+header('Content-Length: ' . strlen($pdf));
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+echo $pdf;
+exit;
