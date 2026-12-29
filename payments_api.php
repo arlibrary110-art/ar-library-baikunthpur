@@ -444,6 +444,7 @@ if ($action === "list") {
     ]);
     exit;
 }
+
 if ($action === "add") {
     $memberInput = trim((string)($_POST["member_id"] ?? ""));
     $memberId = ctype_digit($memberInput) ? (int)$memberInput : 0;
@@ -472,6 +473,11 @@ if ($action === "add") {
 
     $dateObject = DateTime::createFromFormat("Y-m-d", $paymentDate);
     if (!$dateObject || $dateObject->format("Y-m-d") !== $paymentDate) payment_json_out(false, "Invalid payment date.");
+
+    $dupKey = 'pay_add|' . ($_SESSION['staff_id'] ?? '') . '|' . strtolower($memberInput) . '|' . number_format($amount, 2, '.', '') . '|' . $paymentDate;
+    if (ar_prevent_duplicate_action($dupKey, 25)) {
+        payment_json_out(false, "Duplicate payment blocked: This exact payment was just recorded a few seconds ago. Please refresh Fee Records to verify.");
+    }
 
     if (!$conn->begin_transaction()) payment_json_out(false, "Could not start payment transaction.");
 
@@ -608,7 +614,6 @@ if ($action === "add") {
         payment_json_out(false, $e->getMessage());
     }
 }
-
 if ($action === "get") {
     $id = intval($_GET["id"] ?? 0);
     if ($id <= 0) {
