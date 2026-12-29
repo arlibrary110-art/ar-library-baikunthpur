@@ -1,5 +1,15 @@
 <?php
-// Shared security helpers for AR Library Management System.
+// Shared security helpers for AR Library Management System (Hardened).
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+
+if (!headers_sent()) {
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: strict-origin-when-cross-origin');
+}
+
 if (session_status() !== PHP_SESSION_ACTIVE) {
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
@@ -99,6 +109,23 @@ function verify_state_change() {
             json_out(false, 'Invalid request source.', [], 403);
         }
     }
+}
+
+/* -------------------------------------------------------------------------
+   Duplicate Submission Guard (Prevents Double Click / Double Payment)
+------------------------------------------------------------------------- */
+function ar_prevent_duplicate_action(string $actionKey, int $windowSeconds = 20): bool {
+    $hash = hash('sha256', $actionKey);
+    $file = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_dup_' . $hash . '.lock';
+    $now = time();
+    if (is_file($file)) {
+        $last = (int)@file_get_contents($file);
+        if ($last > 0 && ($now - $last) < $windowSeconds) {
+            return true; // Duplicate detected
+        }
+    }
+    @file_put_contents($file, (string)$now, LOCK_EX);
+    return false;
 }
 
 /* -------------------------------------------------------------------------
