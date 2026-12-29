@@ -1,12 +1,9 @@
 .git
 .gitignore
-node_modules
-npm-debug.log
-*.zip
-*.log
-.DS_Store
 .env
 .env.*
-*service-account*.json
-google-service-account*.json
-migration_tools/*.sql
+AR_Library_Private/
+migration_tools/
+*.sql
+*.md
+*.txt
