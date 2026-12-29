@@ -1,9 +1,6 @@
 <?php
 /**
- * AR Library - MongoDB database adapter (Optimized for Speed & Concurrency).
- *
- * Uses Lazy Write Locking so read-only (GET) requests run without blocking
- * each other or incurring extra MongoDB round-trips.
+ * AR Library - MongoDB database adapter (Phase 1 Hardened for Data Safety).
  */
 @date_default_timezone_set('Asia/Kolkata');
 
@@ -74,16 +71,15 @@ final class ARMongoStatement {
     public function close(): void {}
     public function setResult(?ARMongoResult $result): void { $this->result = $result; }
 }
-
 final class ARMongoDB {
-    private static ?\MongoDB\Client $sharedClient = null;
-    private static string $sharedUri = '';
-
     private SQLite3 $sqlite;
     private string $databaseName;
     private $client;
     private $database;
+    private array $tables = [];
     private array $dirty = [];
+    private array $explicitDeletes = [];
+    private array $initialRowCounts = [];
     private bool $loaded = false;
     private array $loadedTables = [];
     private bool $inTransaction = false;
@@ -178,16 +174,12 @@ final class ARMongoDB {
         }
 
         try {
-            if (self::$sharedClient === null || self::$sharedUri !== $uri) {
-                self::$sharedClient = new \MongoDB\Client($uri, [], [
-                    'serverSelectionTimeoutMS' => 10000,
-                    'connectTimeoutMS' => 10000,
-                ]);
-                self::$sharedUri = $uri;
-            }
-            $this->client = self::$sharedClient;
+            $this->client = new \MongoDB\Client($uri, [], [
+                'serverSelectionTimeoutMS' => 10000,
+                'connectTimeoutMS' => 10000,
+            ]);
             $this->database = $this->client->selectDatabase($this->databaseName);
-
+            $this->acquireDistributedSyncLock();
             $this->sqlite = new SQLite3(':memory:');
             $this->sqlite->busyTimeout(5000);
             $this->sqlite->exec('PRAGMA foreign_keys=OFF');
@@ -195,17 +187,21 @@ final class ARMongoDB {
             $this->registerFunctions();
             $this->createSchema();
             $this->ensureMongoIndexes();
-
-            // Load only small bootstrap tables. No global lock is acquired for read-only requests.
             $this->loadMongoTables(['staff','library_settings','fee_settings']);
             $this->seedDefaults();
-
             register_shutdown_function(function () {
                 $previousHandler = set_error_handler(function ($severity, $message, $file, $line) {
                     throw new ErrorException($message, 0, $severity, $file, $line);
                 });
                 try {
-                    $this->flushDirty();
+                    if ($this->inTransaction) {
+                        error_log('Aborting uncommitted SQLite transaction at shutdown to prevent partial MongoDB sync.');
+                        @$this->sqlite->exec('ROLLBACK');
+                        $this->inTransaction = false;
+                        $this->dirty = [];
+                    } else {
+                        $this->flushDirty();
+                    }
                 } catch (Throwable $e) {
                     error_log('MongoDB sync failed: ' . $e->getMessage());
                 } finally {
@@ -217,32 +213,9 @@ final class ARMongoDB {
             $this->fail('MongoDB connection failed: '.$e->getMessage());
         }
     }
-
-    private function ensureWriteLock(): void {
-        if ($this->syncLockOwner !== null) {
-            $this->keepDistributedSyncLockFresh();
-            return;
-        }
-        $this->acquireDistributedSyncLock();
-        $previouslyLoaded = array_keys($this->loadedTables);
-        if ($previouslyLoaded) {
-            $this->loadedTables = [];
-            $this->loaded = false;
-            foreach ($previouslyLoaded as $t) {
-                $this->sqlite->exec('DELETE FROM "' . $t . '"');
-            }
-            $this->loadMongoTables($previouslyLoaded);
-        }
-    }
-
-    private function isWriteSql(string $sql): bool {
-        return (bool)preg_match('/^\s*(INSERT|UPDATE|DELETE|REPLACE|DROP\s+TABLE)\b/i', $sql);
-    }
-
     private function acquireDistributedSyncLock(): void {
-        if ($this->syncLockOwner !== null) return;
         $locks = $this->database->selectCollection('_ar_library_locks');
-        $owner = bin2hex(random_bytes(16));
+        $this->syncLockOwner = bin2hex(random_bytes(16));
         $epoch = new \MongoDB\BSON\UTCDateTime(0);
         try {
             $locks->insertOne(['_id' => self::SYNC_LOCK_ID, 'owner' => '', 'expiresAt' => $epoch]);
@@ -257,27 +230,24 @@ final class ARMongoDB {
             $expires = new \MongoDB\BSON\UTCDateTime($nowMs + self::SYNC_LOCK_LEASE_MS);
             $doc = $locks->findOneAndUpdate(
                 ['_id' => self::SYNC_LOCK_ID, '$or' => [
-                    ['owner' => $owner],
+                    ['owner' => $this->syncLockOwner],
                     ['expiresAt' => ['$lte' => $nowDate]],
                     ['expiresAt' => ['$exists' => false]],
                     ['renewedAt' => ['$lte' => $staleBefore]],
                     ['renewedAt' => ['$exists' => false], 'acquiredAt' => ['$lte' => $staleBefore]],
                 ]],
-                ['$set' => ['owner' => $owner, 'expiresAt' => $expires, 'acquiredAt' => $nowDate]],
+                ['$set' => ['owner' => $this->syncLockOwner, 'expiresAt' => $expires, 'acquiredAt' => $nowDate]],
                 ['returnDocument' => \MongoDB\Operation\FindOneAndUpdate::RETURN_DOCUMENT_AFTER]
             );
-            if ($doc && ($doc['owner'] ?? null) === $owner) {
-                $this->syncLockOwner = $owner;
-                $this->lastLockRenewalAt = microtime(true);
-                return;
-            }
-            usleep(100000);
+            if ($doc && ($doc['owner'] ?? null) === $this->syncLockOwner) { $this->lastLockRenewalAt = microtime(true); return; }
+            usleep(200000);
         } while (microtime(true) < $deadline);
+        $this->syncLockOwner = null;
         throw new RuntimeException('Could not acquire shared database synchronization lock within 45 seconds. Please retry.');
     }
 
     private function renewDistributedSyncLock(): void {
-        if ($this->syncLockOwner === null) return;
+        if ($this->syncLockOwner === null) throw new RuntimeException('Database synchronization lock is not held.');
         $now = new \MongoDB\BSON\UTCDateTime((int) floor(microtime(true) * 1000));
         $expires = new \MongoDB\BSON\UTCDateTime((int) floor(microtime(true) * 1000) + self::SYNC_LOCK_LEASE_MS);
         $result = $this->database->selectCollection('_ar_library_locks')->updateOne(
@@ -291,7 +261,7 @@ final class ARMongoDB {
     }
 
     private function keepDistributedSyncLockFresh(bool $force = false): void {
-        if ($this->syncLockOwner === null) return;
+        if ($this->syncLockOwner === null) throw new RuntimeException('Database synchronization lock is not held.');
         if ($force || (microtime(true) - $this->lastLockRenewalAt) >= 30.0) {
             $this->renewDistributedSyncLock();
         }
@@ -317,6 +287,7 @@ final class ARMongoDB {
         $this->errno = 1;
         $this->sqlite = new SQLite3(':memory:');
     }
+
     private function registerFunctions(): void {
         $this->sqlite->createFunction('CURDATE', fn() => date('Y-m-d'), 0);
         $this->sqlite->createFunction('NOW', fn() => date('Y-m-d H:i:s'), 0);
@@ -363,16 +334,36 @@ final class ARMongoDB {
             $this->sqlite->exec('CREATE TABLE IF NOT EXISTS "'.$table.'" ('.implode(',',$cols).')');
         }
         $indexes = [
-            'members' => [['member_id'], ['phone'], ['status'], ['validity_date'], ['joining_date']],
-            'member_fees' => [['member_id'], ['status'], ['payment_date'], ['due_date'], ['receipt_no']],
-            'payments' => [['member_id'], ['member_code'], ['payment_date'], ['receipt_no']],
-            'member_seats' => [['member_id'], ['status'], ['end_date'], ['seat_no']],
-            'attendance' => [['member_id'], ['attendance_date'], ['status']],
-            'enquiries' => [['status'], ['created_at']],
-            'expenses' => [['expense_date'], ['category']],
-            'activity_logs' => [['staff_id'], ['created_at'], ['action']],
-            'staff_permissions' => [['staff_id'], ['permission_key']],
-            'member_messages' => [['created_at'], ['staff_id']],
+            'members' => [
+                ['member_id'], ['phone'], ['status'], ['validity_date'], ['joining_date']
+            ],
+            'member_fees' => [
+                ['member_id'], ['status'], ['payment_date'], ['due_date'], ['receipt_no']
+            ],
+            'payments' => [
+                ['member_id'], ['member_code'], ['payment_date'], ['receipt_no']
+            ],
+            'member_seats' => [
+                ['member_id'], ['status'], ['end_date'], ['seat_no']
+            ],
+            'attendance' => [
+                ['member_id'], ['attendance_date'], ['status']
+            ],
+            'enquiries' => [
+                ['status'], ['created_at']
+            ],
+            'expenses' => [
+                ['expense_date'], ['category']
+            ],
+            'activity_logs' => [
+                ['staff_id'], ['created_at'], ['action']
+            ],
+            'staff_permissions' => [
+                ['staff_id'], ['permission_key']
+            ],
+            'member_messages' => [
+                ['created_at'], ['staff_id']
+            ],
         ];
         foreach ($indexes as $table => $colsList) {
             foreach ($colsList as $cols) {
@@ -386,7 +377,7 @@ final class ARMongoDB {
     }
 
     private function ensureMongoIndexes(): void {
-        $marker = '/tmp/ar_library_mongo_indexes_ready_v3';
+        $marker = '/tmp/ar_library_mongo_indexes_ready_v4';
         if (is_file($marker)) return;
         $indexes = [
             'members' => [['member_id'=>1],['phone'=>1],['status'=>1],['validity_date'=>1],['joining_date'=>1]],
@@ -449,7 +440,7 @@ final class ARMongoDB {
             $projection = array_fill_keys($def['columns'], 1);
             $cursor = $collection->find([], [
                 'sort' => ['id' => 1],
-                'batchSize' => 1000,
+                'batchSize' => 500,
                 'projection' => $projection,
             ]);
             $ownsTransaction = !$this->inTransaction;
@@ -492,11 +483,11 @@ final class ARMongoDB {
                 if ($ownsTransaction) @$this->sqlite->exec('ROLLBACK');
                 throw $e;
             }
+            $this->initialRowCounts[$table] = $loadedDocumentCount;
             $this->loadedTables[$table] = true;
         }
         $this->loaded = count($this->loadedTables) === count(self::SCHEMA);
     }
-
     private function normalizeMongoValue($v,string $type) {
         if($v===null) return null;
         if($v instanceof \MongoDB\BSON\Int64 || $v instanceof \MongoDB\BSON\Int32) $v=(int)$v;
@@ -509,30 +500,13 @@ final class ARMongoDB {
     private function seedDefaults(): void {
         $count=(int)($this->sqlite->querySingle('SELECT COUNT(*) FROM staff')??0);
         if($count===0){
-            $this->ensureWriteLock();
             $this->sqlite->exec("INSERT INTO staff(staff_id,name,password,role,status,created_at) VALUES('STF-001','Administrator','$2y$12$3R2/WsLLy8JphNj6BD4id.lw.2.RI9HHlUi83RbQU2FrbUAZWj8H2','admin','active',NOW())");
             $this->dirty['staff']=true;
         }
         $settings=['library_name'=>'AR LIBRARY','phone'=>'8349852152','address'=>'Ward No. 15, Sarkari Hospital ke Samane, Baikunthpur, Rewa, Madhya Pradesh - 486441','opening_time'=>'08:00','closing_time'=>'20:00','morning_end'=>'14:00','evening_start'=>'14:00','total_seats'=>'79','total_lockers'=>'79','monthly_fee'=>'1100','currency'=>'INR','receipt_footer'=>'Thank you for choosing AR Library.','attendance_latitude'=>'24.735323','attendance_longitude'=>'81.409182','attendance_radius_meters'=>'100'];
-        foreach($settings as $k=>$v){
-            $exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM library_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");
-            if(!$exists){
-                $this->ensureWriteLock();
-                $st=$this->sqlite->prepare('INSERT INTO library_settings(setting_key,setting_value) VALUES(?,?)');
-                $st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();
-                $this->dirty['library_settings']=true;
-            }
-        }
+        foreach($settings as $k=>$v){$exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM library_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");if(!$exists){$st=$this->sqlite->prepare('INSERT INTO library_settings(setting_key,setting_value) VALUES(?,?)');$st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();$this->dirty['library_settings']=true;}}
         $fees=['half_day_one'=>600,'half_day_three'=>1710,'half_day_six'=>3240,'half_reserved_one'=>800,'half_reserved_three'=>2280,'half_reserved_six'=>4320,'full_day_one'=>1100,'full_day_three'=>3135,'full_day_six'=>5940,'full_reserved_one'=>1300,'full_reserved_three'=>3705,'full_reserved_six'=>7020];
-        foreach($fees as $k=>$v){
-            $exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM fee_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");
-            if(!$exists){
-                $this->ensureWriteLock();
-                $st=$this->sqlite->prepare('INSERT INTO fee_settings(setting_key,setting_value) VALUES(?,?)');
-                $st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();
-                $this->dirty['fee_settings']=true;
-            }
-        }
+        foreach($fees as $k=>$v){$exists=(int)$this->sqlite->querySingle("SELECT COUNT(*) FROM fee_settings WHERE setting_key='".$this->sqlite->escapeString($k)."'");if(!$exists){$st=$this->sqlite->prepare('INSERT INTO fee_settings(setting_key,setting_value) VALUES(?,?)');$st->bindValue(1,$k);$st->bindValue(2,$v);$st->execute();$this->dirty['fee_settings']=true;}}
     }
 
     private function flushDirty(): void {
@@ -540,10 +514,11 @@ final class ARMongoDB {
         $tables = array_values(array_filter(array_keys($this->dirty), fn($table) => isset(self::SCHEMA[$table])));
         if (!$tables) { $this->dirty = []; return; }
 
-        $this->ensureWriteLock();
-
         $snapshots = [];
         foreach ($tables as $table) {
+            if (empty($this->loadedTables[$table])) {
+                throw new RuntimeException('Refusing to sync unloaded table '.$table.' to MongoDB.');
+            }
             $this->keepDistributedSyncLockFresh(true);
             $def = self::SCHEMA[$table];
             $res = $this->sqlite->query('SELECT * FROM "'.$table.'"');
@@ -556,6 +531,11 @@ final class ARMongoDB {
                     if ($value !== null) $doc[$column] = $this->mongoValue($value, $def['types'][$column] ?? 'TEXT');
                 }
                 $docs[] = $doc;
+            }
+            // Data Safety Guard: prevent accidental empty overwrite of populated tables unless DELETE was executed
+            $initialCount = (int)($this->initialRowCounts[$table] ?? 0);
+            if ($initialCount > 0 && count($docs) === 0 && empty($this->explicitDeletes[$table])) {
+                throw new RuntimeException('Safety check blocked an unexpected empty overwrite for table '.$table.'.');
             }
             $snapshots[$table] = $docs;
         }
@@ -575,11 +555,13 @@ final class ARMongoDB {
                 $collection = $this->database->selectCollection($table);
                 $collection->deleteMany([], ['session' => $session]);
                 if ($docs) $collection->insertMany($docs, ['session' => $session, 'ordered' => true]);
+                $this->initialRowCounts[$table] = count($docs);
             }
 
             $this->keepDistributedSyncLockFresh(true);
             $session->commitTransaction();
             $this->dirty = [];
+            $this->explicitDeletes = [];
         } catch (Throwable $e) {
             if ($session) { try { $session->abortTransaction(); } catch (Throwable $ignored) {} }
             throw new RuntimeException('Atomic MongoDB sync failed; no partial table sync was committed: '.$e->getMessage(), 0, $e);
@@ -599,26 +581,21 @@ final class ARMongoDB {
     public function query(string $sql) { $this->affected_rows=0;$this->error='';$this->errno=0;return $this->executeSql($sql,[],[],null); }
     public function real_escape_string($value): string { return SQLite3::escapeString((string)$value); }
     public function set_charset($charset): bool { return true; }
-    public function begin_transaction(): bool {
-        $this->ensureWriteLock();
-        $this->inTransaction=true;
-        return $this->sqlite->exec('BEGIN');
-    }
+    public function begin_transaction(): bool { $this->inTransaction=true; return $this->sqlite->exec('BEGIN'); }
     public function commit(): bool { $ok=$this->sqlite->exec('COMMIT');$this->inTransaction=false;return $ok; }
-    public function rollback(): bool { $ok=$this->sqlite->exec('ROLLBACK');$this->inTransaction=false;return $ok; }
+    public function rollback(): bool { $ok=$this->sqlite->exec('ROLLBACK');$this->inTransaction=false;$this->dirty=[];$this->explicitDeletes=[];return $ok; }
     public function syncNow(): void {
         if ($this->error !== '') throw new RuntimeException($this->error);
         $this->flushDirty();
     }
 
-    public function close(): void { try { $this->flushDirty(); } finally { $this->sqlite->close(); $this->releaseDistributedSyncLock(); } }
+    public function close(): void { try { if(!$this->inTransaction) $this->flushDirty(); } finally { $this->sqlite->close(); $this->releaseDistributedSyncLock(); } }
     public function more_results(): bool { return false; }
     public function next_result(): bool { return false; }
     public function multi_query(string $sql): bool { $ok=true;foreach($this->splitSql($sql) as $part){if(!$this->query($part)){$ok=false;break;}}return $ok; }
 
     public function executePrepared(string $sql,array $refs,array $types,ARMongoStatement $stmt): bool {
-        if ($this->isWriteSql($sql)) $this->ensureWriteLock();
-        else $this->keepDistributedSyncLockFresh();
+        $this->keepDistributedSyncLockFresh();
         $this->ensureTablesForSql($sql);
         $vals=[];foreach($refs as $i=>$v){$type=$types[$i]??'s';if($type==='i')$vals[]=(int)$v;elseif($type==='d')$vals[]=(float)$v;elseif($type==='b')$vals[]=(int)$v;else$vals[]=$v;}
         $converted=$this->rewriteSql($sql);
@@ -632,12 +609,11 @@ final class ARMongoDB {
     }
 
     private function executeSql(string $sql,array $vals,array $types,?ARMongoStatement $stmt){
-        if ($this->isWriteSql($sql)) $this->ensureWriteLock();
-        else $this->keepDistributedSyncLockFresh();
+        $this->keepDistributedSyncLockFresh();
         $this->ensureTablesForSql($sql);
         $s=trim($this->rewriteSql($sql));if($s==='')return true;
         if(preg_match('/^\s*(CREATE|ALTER|DROP|SET)\b/i',$s)){
-            if(preg_match('/^\s*DROP\s+TABLE/i',$s)&&preg_match('/DROP\s+TABLE(?:\s+IF\s+EXISTS)?\s+`?(\w+)`?/i',$s,$m)&&isset(self::SCHEMA[$m[1]])){$this->sqlite->exec('DELETE FROM "'.$m[1].'"');$this->dirty[$m[1]]=true;}
+            if(preg_match('/^\s*DROP\s+TABLE/i',$s)&&preg_match('/DROP\s+TABLE(?:\s+IF\s+EXISTS)?\s+`?(\w+)`?/i',$s,$m)&&isset(self::SCHEMA[$m[1]])){$this->sqlite->exec('DELETE FROM "'.$m[1].'"');$this->dirty[$m[1]]=true;$this->explicitDeletes[$m[1]]=true;}
             return true;
         }
         if(preg_match('/^\s*SHOW\s+TABLES/i',$s)){ $rows=[];foreach(array_keys(self::SCHEMA) as $t)$rows[]=['Tables_in_ar_library'=>$t];return new ARMongoResult($rows,['Tables_in_ar_library']); }
@@ -667,7 +643,13 @@ final class ARMongoDB {
     }
 
     private function markDirtyFromSql(string $sql): void {
-        if(preg_match('/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i',$sql)&&preg_match('/\b(?:INTO|UPDATE|FROM|TABLE)\s+[`"]?([A-Za-z0-9_]+)/i',$sql,$tm)){$table=$tm[1];if(isset(self::SCHEMA[$table]))$this->dirty[$table]=true;}
+        if(preg_match('/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i',$sql,$op)&&preg_match('/\b(?:INTO|UPDATE|FROM|TABLE)\s+[`"]?([A-Za-z0-9_]+)/i',$sql,$tm)){
+            $table=$tm[1];
+            if(isset(self::SCHEMA[$table])){
+                $this->dirty[$table]=true;
+                if(strtoupper($op[1])==='DELETE') $this->explicitDeletes[$table]=true;
+            }
+        }
     }
     private function sqliteType(string $type): int { return $type==='INTEGER'?SQLITE3_INTEGER:($type==='REAL'?SQLITE3_FLOAT:SQLITE3_TEXT); }
     private function sqliteTypeFromValue($v): int { return is_int($v)?SQLITE3_INTEGER:(is_float($v)?SQLITE3_FLOAT:SQLITE3_TEXT); }
