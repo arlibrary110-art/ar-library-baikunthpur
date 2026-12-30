@@ -4,6 +4,10 @@ require_once __DIR__ . '/db.php';
 
 header("Content-Type: application/json; charset=utf-8");
 
+if ($_SERVER["REQUEST_METHOD"] === "GET" && ($_GET["action"] ?? "") === "csrf") {
+    json_out(true, "", ["csrf_token" => csrf_token()]);
+}
+
 if ($_SERVER["REQUEST_METHOD"] !== "POST") {
     json_out(false, "Invalid request", [], 405);
 }
