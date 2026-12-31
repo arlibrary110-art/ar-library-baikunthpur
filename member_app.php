@@ -71,29 +71,313 @@ input,textarea,button{max-width:100%;touch-action:manipulation}button{cursor:poi
 <nav class="bottom"><button class="nav active" data-screen="dashboard" onclick="showScreen('dashboard')"><span>⌂</span>Home</button><button class="nav" data-screen="attendance" onclick="showScreen('attendance')"><span>📅</span>Attendance</button><button class="nav" data-screen="fees" onclick="showScreen('fees')"><span>💳</span>Fees</button><button class="nav" data-screen="profile" onclick="showScreen('profile')"><span>👤</span>Profile</button></nav>
 </div>
 <script>
-const initialQR=<?php echo json_encode($qr,JSON_UNESCAPED_SLASHES); ?>;let scanner=null,current=null,calendarCursor=new Date();
-const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));
-function showScreen(id){document.querySelectorAll('.screen').forEach(x=>x.classList.toggle('active',x.id===id));document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.screen===id));window.scrollTo({top:0,behavior:'smooth'});if(id==='attendance')loadMe();if(id==='fees')loadMe();}
-function setText(id,v){const e=document.getElementById(id);if(e)e.textContent=v??'—';}
-function render(data){current=data;const m=data.member||{};const initials=(m.name||'AR').split(/\s+/).slice(0,2).map(x=>x[0]).join('').toUpperCase();['avatar','profileAvatar'].forEach(id=>setText(id,initials));setText('dashName',m.name||'Member');setText('dashId','Member ID: '+(m.member_id||'—'));setText('dashStatus',m.status||'Active');setText('dashValid',m.validity_date||'—');setText('dashFeeDue','₹'+Number(m.fee_due||0).toLocaleString('en-IN'));setText('dashFeeStatus',Number(m.fee_due||0)>0?'Payment pending':'No pending fee');setText('profileName',m.name||'Member');setText('profileId','Member ID: '+(m.member_id||'—'));setText('profileStatus',m.status||'Active');setText('seatNo',m.seat_no||'Not Assigned');setText('seatStatus',m.seat_no?'Active':'Not Assigned');setText('seatType',m.seat_no?'Assigned':'—');setText('seatShift',m.shift||'Full Day');setText('seatValid',m.validity_date||'—');
- document.getElementById('profileRows').innerHTML=[['Mobile',m.phone],['Email',m.email],['Father Name',m.father_name],['Course / Exam',m.course||m.membership_plan],['Joining Date',m.joining_date],['Birthday',m.date_of_birth],['Valid Till',m.validity_date],['Seat No.',m.seat_no||'Not Assigned'],['Membership',m.membership_plan],['Address',m.address]].map(r=>`<div class="row"><b>${esc(r[0])}</b><span class="value">${esc(r[1]||'—')}</span></div>`).join('');
- const birthdayInput=document.getElementById('profileBirthday');const addressInput=document.getElementById('profileAddress');if(birthdayInput&&!document.getElementById('profileEditForm').dataset.editing){birthdayInput.value=m.date_of_birth||'';addressInput.value=m.address||'';}
- setText('feePending','₹'+Number(m.fee_due||0).toLocaleString('en-IN'));setText('feePlan',m.membership_plan||'—');renderPayments(data.payments||[]);renderAttendanceCalendar(data.attendance_calendar||data.attendance||[]);const rows=data.attendance||[];document.getElementById('history').innerHTML=rows.length?rows.map(r=>`<tr><td>${esc(r.attendance_date)}</td><td>${esc(r.check_in_time||'—')}</td><td>${esc(r.check_out_time||'—')}</td><td><span class="pill">${esc(r.status||'')}</span></td></tr>`).join(''):'<tr><td colspan="4" class="empty">No attendance records yet.</td></tr>';const t=data.today||{};setText('todayIn',t.check_in_time||'—');setText('todayOut',t.check_out_time||'—');setText('todayStatus',t.status||'Not Marked');if(t.check_in_time&&!t.check_out_time)document.getElementById('msg').textContent='Checked In at '+t.check_in_time+'. Scan again when leaving.';else if(t.check_out_time)document.getElementById('msg').textContent='Today attendance completed.';}
-function renderPayments(rows){const box=document.getElementById('paymentHistory');if(!box)return;if(!rows.length){box.innerHTML='<div class="empty">No payment history available.</div>';return;}box.innerHTML=rows.map(p=>`<div class="payment-item"><div><strong>${esc(p.receipt_no||'Payment')}</strong><small>${esc(p.payment_date||'—')}${p.payment_method?' • '+esc(p.payment_method):''}</small>${p.id?`<a class="receipt-dl" href="member_api.php?action=receipt_pdf&id=${Number(p.id)}">🧾 Download PDF</a>`:''}</div><div class="payment-amount">+₹${Number(p.amount||0).toLocaleString('en-IN')}<small style="color:#07844c">Paid</small></div></div>`).join('');}
-function renderAttendanceCalendar(rows){const box=document.getElementById('attendanceCalendar');if(!box)return;const y=calendarCursor.getFullYear(),m=calendarCursor.getMonth(),first=new Date(y,m,1).getDay(),days=new Date(y,m+1,0).getDate();setText('calendarMonth',calendarCursor.toLocaleDateString('en-IN',{month:'long',year:'numeric'}));const byDate={};(Array.isArray(rows)?rows:[]).forEach(r=>{if(r.attendance_date)byDate[String(r.attendance_date).slice(0,10)]=String(r.status||'Present').toLowerCase();});const member=current?.member||{};const joining=String(member.joining_date||'').slice(0,10);const validity=String(member.validity_date||'').slice(0,10);const today=new Date();const todayKey=today.getFullYear()+'-'+String(today.getMonth()+1).padStart(2,'0')+'-'+String(today.getDate()).padStart(2,'0');let html='';for(let i=0;i<first;i++)html+='<span class="calendar-day blank"></span>';for(let d=1;d<=days;d++){const key=y+'-'+String(m+1).padStart(2,'0')+'-'+String(d).padStart(2,'0');const st=byDate[key]||'';const isToday=key===todayKey;const isPast=key<todayKey;const withinMembership=!!joining&&key>=joining&&(!validity||key<=validity);let cls='';if(st.includes('present')||st==='open'||st==='completed'||st==='closed'||st==='checked in'||st==='checked-in')cls='present';else if(st.includes('absent'))cls='absent';else if(isPast&&withinMembership)cls='absent';html+=`<span class="calendar-day ${cls} ${isToday?'today':''}">${d}</span>`;}box.innerHTML=html;}
-function changeCalendar(delta){calendarCursor=new Date(calendarCursor.getFullYear(),calendarCursor.getMonth()+delta,1);renderAttendanceCalendar(current?.attendance_calendar||current?.attendance||[]);}
-function toggleProfileEditor(show){const form=document.getElementById('profileEditForm');form.classList.toggle('hidden',!show);form.dataset.editing=show?'1':'';document.getElementById('profileEditMessage').textContent='';if(show){const m=current?.member||{};document.getElementById('profileBirthday').value=m.date_of_birth||'';document.getElementById('profileAddress').value=m.address||'';}}
-async function saveMemberProfile(event){event.preventDefault();const form=document.getElementById('profileEditForm');const button=document.getElementById('profileSaveButton');const message=document.getElementById('profileEditMessage');const fd=new FormData(form);fd.append('csrf_token',document.querySelector('meta[name=csrf-token]').content);button.disabled=true;button.textContent='Saving...';message.textContent='';try{const response=await fetch('member_api.php?action=profile_update',{method:'POST',body:fd,cache:'no-store'});const data=await response.json();if(!response.ok||!data.success)throw new Error(data.message||'Could not update profile.');message.textContent=data.message||'Profile updated successfully.';form.dataset.editing='';await loadMe();toggleProfileEditor(false);}catch(error){message.textContent=error.message||'Could not connect to server. Please try again.';}finally{button.disabled=false;button.textContent='Save Changes';}}
-function renderNotifications(list){const all=document.getElementById('allNotifications');if(all)all.innerHTML=(!Array.isArray(list)||!list.length)?'<div class="empty">No new notifications.</div>':list.map(n=>`<div class="notice"><b>${esc(n.icon||'🔔')} ${esc(n.title||'Notification')}</b><div style="font-size:12px;line-height:1.4">${esc(n.message||'')}</div><small>${esc(n.created_at||'')}</small></div>`).join('');const box=document.getElementById('notifications');if(!Array.isArray(list)||!list.length){box.innerHTML='<div class="empty">No new notifications.</div>';return;}box.innerHTML=list.slice(0,5).map(n=>`<div class="notice"><b>${esc(n.icon||'🔔')} ${esc(n.title||'Notification')}</b><div style="font-size:12px;line-height:1.4">${esc(n.message||'')}</div><small>${esc(n.created_at||'')}</small></div>`).join('');}
-async function loadNotifications(){try{const r=await fetch('member_api.php?action=notifications',{cache:'no-store'}),d=await r.json();if(d.success)renderNotifications(d.notifications||[]);}catch(e){console.error(e)}}
-function refreshMemberApp(){location.reload();}
-function requestRenewal(){const m=current?.member||{};const text='AR Library Renewal Request\n\nMember: '+(m.name||'Member')+'\nMember ID: '+(m.member_id||'—')+'\nCurrent Plan: '+(m.membership_plan||'—')+'\nValid Till: '+(m.validity_date||'—')+'\n\nI want to renew my library membership.';window.open('https://wa.me');}
-async function loadMe(){try{const r=await fetch('member_api.php?action=me',{cache:'no-store'}),d=await r.json();if(!d.success){location.href='member_login.php';return}render(d)}catch(e){console.error(e);if(document.getElementById('msg'))document.getElementById('msg').textContent='Could not load member data.'}}
-function extractToken(text){try{const u=new URL(text);return u.searchParams.get('qr')||u.searchParams.get('token')||''}catch(e){return text.trim()}}
-async function sendScan(token){if(!/^permanent\.[a-f0-9]{32}$/i.test(token)){document.getElementById('msg').textContent='Invalid AR Library attendance QR.';return}document.getElementById('msg').textContent='QR verified. Getting your location...';if(!navigator.geolocation){document.getElementById('msg').textContent='Location is not supported on this device.';return}navigator.geolocation.getCurrentPosition(async p=>{const fd=new FormData();fd.append('token',token);fd.append('latitude',p.coords.latitude);fd.append('longitude',p.coords.longitude);fd.append('accuracy',p.coords.accuracy||'');fd.append('csrf_token',document.querySelector('meta[name=csrf-token]').content);try{const r=await fetch('attendance_api.php?action=scan_attendance',{method:'POST',body:fd,cache:'no-store'}),d=await r.json();document.getElementById('msg').textContent=d.message||'Attendance updated';if(d.success)loadMe()}catch(e){document.getElementById('msg').textContent='Could not connect to attendance server.'}},e=>{document.getElementById('msg').textContent=e.code===1?'Location permission denied.':e.code===2?'Location unavailable. Turn on GPS.':'Could not get location. Try again.'},{enableHighAccuracy:true,timeout:15000,maximumAge:0})}
-async function onScanSuccess(text){const token=extractToken(text);await stopScanner();await sendScan(token)}
-async function startScanner(){document.getElementById('scanBtn').classList.add('hidden');document.getElementById('reader').classList.remove('hidden');document.getElementById('stopBtn').classList.remove('hidden');document.getElementById('msg').textContent='Camera starting...';try{if(typeof Html5Qrcode==='undefined')throw new Error('QR library not loaded');scanner=new Html5Qrcode('reader');const cfg={fps:10,qrbox:{width:230,height:230}};try{await scanner.start({facingMode:{exact:'environment'}},cfg,onScanSuccess,()=>{})}catch(e){const cams=await Html5Qrcode.getCameras();if(!cams.length)throw e;await scanner.start(cams[0].id,cfg,onScanSuccess,()=>{})}document.getElementById('msg').textContent='Point camera at office QR.'}catch(e){console.error(e);document.getElementById('msg').textContent='Camera could not start. Allow camera permission and try again.';await stopScanner()}}
-async function stopScanner(){if(scanner){try{await scanner.stop()}catch(e){}try{scanner.clear()}catch(e){}scanner=null}document.getElementById('reader').classList.add('hidden');document.getElementById('stopBtn').classList.add('hidden');document.getElementById('scanBtn').classList.remove('hidden')}
-async function logout(){try{const fd=new FormData();fd.append('csrf_token',document.querySelector('meta[name=csrf-token]').content);await fetch('member_api.php?action=logout',{method:'POST',body:fd,cache:'no-store'})}catch(e){}location.href='member_login.php'}
-loadMe();loadNotifications();if(initialQR)setTimeout(()=>sendScan(initialQR),500);
-</script></body></html>
+const initialQR = <?php echo json_encode($qr, JSON_UNESCAPED_SLASHES); ?>;
+let scanner = null, current = null, calendarCursor = new Date();
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));
+
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(x => x.classList.toggle('active', x.id === id));
+  document.querySelectorAll('.nav').forEach(x => x.classList.toggle('active', x.dataset.screen === id));
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  if (id === 'attendance') loadMe();
+  if (id === 'fees') loadMe();
+}
+
+function setText(id, v) {
+  const e = document.getElementById(id);
+  if (e) e.textContent = v ?? '—';
+}
+
+function render(data) {
+  current = data;
+  const m = data.member || {};
+  const initials = (m.name || 'AR').split(/\s+/).slice(0, 2).map(x => x[0]).join('').toUpperCase();
+  ['avatar', 'profileAvatar'].forEach(id => setText(id, initials));
+  setText('dashName', m.name || 'Member');
+  setText('dashId', 'Member ID: ' + (m.member_id || '—'));
+  setText('dashStatus', m.status || 'Active');
+  setText('dashValid', m.validity_date || '—');
+  setText('dashFeeDue', '₹' + Number(m.fee_due || 0).toLocaleString('en-IN'));
+  setText('dashFeeStatus', Number(m.fee_due || 0) > 0 ? 'Payment pending' : 'No pending fee');
+  setText('profileName', m.name || 'Member');
+  setText('profileId', 'Member ID: ' + (m.member_id || '—'));
+  setText('profileStatus', m.status || 'Active');
+  setText('seatNo', m.seat_no || 'Not Assigned');
+  setText('seatStatus', m.seat_no ? 'Active' : 'Not Assigned');
+  setText('seatType', m.seat_no ? 'Assigned' : '—');
+  setText('seatShift', m.shift || 'Full Day');
+  setText('seatValid', m.validity_date || '—');
+
+  document.getElementById('profileRows').innerHTML = [
+    ['Mobile', m.phone],
+    ['Email', m.email],
+    ['Father Name', m.father_name],
+    ['Course / Exam', m.course || m.membership_plan],
+    ['Joining Date', m.joining_date],
+    ['Birthday', m.date_of_birth],
+    ['Valid Till', m.validity_date],
+    ['Seat No.', m.seat_no || 'Not Assigned'],
+    ['Membership', m.membership_plan],
+    ['Address', m.address]
+  ].map(r => `<div class="row"><b>${esc(r[0])}</b><span class="value">${esc(r[1] || '—')}</span></div>`).join('');
+
+  const birthdayInput = document.getElementById('profileBirthday');
+  const addressInput = document.getElementById('profileAddress');
+  if (birthdayInput && !document.getElementById('profileEditForm').dataset.editing) {
+    birthdayInput.value = m.date_of_birth || '';
+    addressInput.value = m.address || '';
+  }
+
+  setText('feePending', '₹' + Number(m.fee_due || 0).toLocaleString('en-IN'));
+  setText('feePlan', m.membership_plan || '—');
+  renderPayments(data.payments || []);
+  renderAttendanceCalendar(data.attendance_calendar || data.attendance || []);
+
+  const rows = data.attendance || [];
+  document.getElementById('history').innerHTML = rows.length
+    ? rows.map(r => `<tr><td>${esc(r.attendance_date)}</td><td>${esc(r.check_in_time || '—')}</td><td>${esc(r.check_out_time || '—')}</td><td><span class="pill">${esc(r.status || '')}</span></td></tr>`).join('')
+    : '<tr><td colspan="4" class="empty">No attendance records yet.</td></tr>';
+
+  const t = data.today || {};
+  setText('todayIn', t.check_in_time || '—');
+  setText('todayOut', t.check_out_time || '—');
+  setText('todayStatus', t.status || 'Not Marked');
+  if (t.check_in_time && !t.check_out_time) {
+    document.getElementById('msg').textContent = 'Checked In at ' + t.check_in_time + '. Scan again when leaving.';
+  } else if (t.check_out_time) {
+    document.getElementById('msg').textContent = 'Today attendance completed.';
+  }
+}
+
+function renderPayments(rows) {
+  const box = document.getElementById('paymentHistory');
+  if (!box) return;
+  if (!rows.length) {
+    box.innerHTML = '<div class="empty">No payment history available.</div>';
+    return;
+  }
+  box.innerHTML = rows.map(p => `<div class="payment-item"><div><strong>${esc(p.receipt_no || 'Payment')}</strong><small>${esc(p.payment_date || '—')}${p.payment_method ? ' • ' + esc(p.payment_method) : ''}</small>${p.id ? `<a class="receipt-dl" href="member_api.php?action=receipt_pdf&id=${Number(p.id)}">🧾 Download PDF</a>` : ''}</div><div class="payment-amount">+₹${Number(p.amount || 0).toLocaleString('en-IN')}<small style="color:#07844c">Paid</small></div></div>`).join('');
+}
+
+function renderAttendanceCalendar(rows) {
+  const box = document.getElementById('attendanceCalendar');
+  if (!box) return;
+  const y = calendarCursor.getFullYear(), m = calendarCursor.getMonth(), first = new Date(y, m, 1).getDay(), days = new Date(y, m + 1, 0).getDate();
+  setText('calendarMonth', calendarCursor.toLocaleDateString('en-IN', {month: 'long', year: 'numeric'}));
+  const byDate = {};
+  (Array.isArray(rows) ? rows : []).forEach(r => {
+    if (r.attendance_date) byDate[String(r.attendance_date).slice(0, 10)] = String(r.status || 'Present').toLowerCase();
+  });
+  const member = current?.member || {};
+  const joining = String(member.joining_date || '').slice(0, 10);
+  const validity = String(member.validity_date || '').slice(0, 10);
+  const today = new Date();
+  const todayKey = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  let html = '';
+  for (let i = 0; i < first; i++) html += '<span class="calendar-day blank"></span>';
+  for (let d = 1; d <= days; d++) {
+    const key = y + '-' + String(m + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    const st = byDate[key] || '';
+    const isToday = key === todayKey;
+    const isPast = key < todayKey;
+    const withinMembership = !!joining && key >= joining && (!validity || key <= validity);
+    let cls = '';
+    if (st.includes('present') || st === 'open' || st === 'completed' || st === 'closed' || st === 'checked in' || st === 'checked-in') cls = 'present';
+    else if (st.includes('absent')) cls = 'absent';
+    else if (isPast && withinMembership) cls = 'absent';
+    html += `<span class="calendar-day ${cls} ${isToday ? 'today' : ''}">${d}</span>`;
+  }
+  box.innerHTML = html;
+}
+
+function changeCalendar(delta) {
+  calendarCursor = new Date(calendarCursor.getFullYear(), calendarCursor.getMonth() + delta, 1);
+  renderAttendanceCalendar(current?.attendance_calendar || current?.attendance || []);
+}
+
+function toggleProfileEditor(show) {
+  const form = document.getElementById('profileEditForm');
+  form.classList.toggle('hidden', !show);
+  form.dataset.editing = show ? '1' : '';
+  document.getElementById('profileEditMessage').textContent = '';
+  if (show) {
+    const m = current?.member || {};
+    document.getElementById('profileBirthday').value = m.date_of_birth || '';
+    document.getElementById('profileAddress').value = m.address || '';
+  }
+}
+
+async function saveMemberProfile(event) {
+  event.preventDefault();
+  const form = document.getElementById('profileEditForm');
+  const button = document.getElementById('profileSaveButton');
+  const message = document.getElementById('profileEditMessage');
+  const fd = new FormData(form);
+  fd.append('csrf_token', document.querySelector('meta[name=csrf-token]').content);
+  button.disabled = true;
+  button.textContent = 'Saving...';
+  message.textContent = '';
+  try {
+    const response = await fetch('member_api.php?action=profile_update', {method: 'POST', body: fd, cache: 'no-store'});
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.message || 'Could not update profile.');
+    message.textContent = data.message || 'Profile updated successfully.';
+    form.dataset.editing = '';
+    await loadMe();
+    toggleProfileEditor(false);
+  } catch (error) {
+    message.textContent = error.message || 'Could not connect to server. Please try again.';
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Save Changes';
+  }
+}
+
+function renderNotifications(list) {
+  const all = document.getElementById('allNotifications');
+  if (all) {
+    all.innerHTML = (!Array.isArray(list) || !list.length)
+      ? '<div class="empty">No new notifications.</div>'
+      : list.map(n => `<div class="notice"><b>${esc(n.icon || '🔔')} ${esc(n.title || 'Notification')}</b><div style="font-size:12px;line-height:1.4">${esc(n.message || '')}</div><small>${esc(n.created_at || '')}</small></div>`).join('');
+  }
+  const box = document.getElementById('notifications');
+  if (!Array.isArray(list) || !list.length) {
+    box.innerHTML = '<div class="empty">No new notifications.</div>';
+    return;
+  }
+  box.innerHTML = list.slice(0, 5).map(n => `<div class="notice"><b>${esc(n.icon || '🔔')} ${esc(n.title || 'Notification')}</b><div style="font-size:12px;line-height:1.4">${esc(n.message || '')}</div><small>${esc(n.created_at || '')}</small></div>`).join('');
+}
+
+async function loadNotifications() {
+  try {
+    const r = await fetch('member_api.php?action=notifications', {cache: 'no-store'});
+    const d = await r.json();
+    if (d.success) renderNotifications(d.notifications || []);
+  } catch (e) { console.error(e); }
+}
+
+function refreshMemberApp() { location.reload(); }
+
+function requestRenewal() {
+  const m = current?.member || {};
+  const text = 'AR Library Renewal Request\n\nMember: ' + (m.name || 'Member') + '\nMember ID: ' + (m.member_id || '—') + '\nCurrent Plan: ' + (m.membership_plan || '—') + '\nValid Till: ' + (m.validity_date || '—') + '\n\nI want to renew my library membership.';
+  const waBase = ['https:', '', 'wa.me', '918349852152'].join('/');
+  window.open(waBase + '?text=' + encodeURIComponent(text), '_blank', 'noopener');
+}
+
+async function loadMe() {
+  try {
+    const r = await fetch('member_api.php?action=me', {cache: 'no-store'});
+    const d = await r.json();
+    if (!d.success) { location.href = 'member_login.php'; return; }
+    render(d);
+  } catch (e) {
+    console.error(e);
+    if (document.getElementById('msg')) document.getElementById('msg').textContent = 'Could not load member data.';
+  }
+}
+
+function extractToken(text) {
+  try {
+    const u = new URL(text);
+    return u.searchParams.get('qr') || u.searchParams.get('token') || '';
+  } catch (e) {
+    return text.trim();
+  }
+}
+
+async function sendScan(token) {
+  if (!/^permanent\.[a-f0-9]{32}$/i.test(token)) {
+    document.getElementById('msg').textContent = 'Invalid AR Library attendance QR.';
+    return;
+  }
+  document.getElementById('msg').textContent = 'QR verified. Getting your location...';
+  if (!navigator.geolocation) {
+    document.getElementById('msg').textContent = 'Location is not supported on this device.';
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(async p => {
+    const fd = new FormData();
+    fd.append('token', token);
+    fd.append('latitude', p.coords.latitude);
+    fd.append('longitude', p.coords.longitude);
+    fd.append('accuracy', p.coords.accuracy || '');
+    fd.append('csrf_token', document.querySelector('meta[name=csrf-token]').content);
+    try {
+      const r = await fetch('attendance_api.php?action=scan_attendance', {method: 'POST', body: fd, cache: 'no-store'});
+      const d = await r.json();
+      document.getElementById('msg').textContent = d.message || 'Attendance updated';
+      if (d.success) loadMe();
+    } catch (e) {
+      document.getElementById('msg').textContent = 'Could not connect to attendance server.';
+    }
+  }, e => {
+    document.getElementById('msg').textContent = e.code === 1
+      ? 'Location permission denied.'
+      : (e.code === 2 ? 'Location unavailable. Turn on GPS.' : 'Could not get location. Try again.');
+  }, {enableHighAccuracy: true, timeout: 15000, maximumAge: 0});
+}
+
+async function onScanSuccess(text) {
+  const token = extractToken(text);
+  await stopScanner();
+  await sendScan(token);
+}
+
+async function startScanner() {
+  document.getElementById('scanBtn').classList.add('hidden');
+  document.getElementById('reader').classList.remove('hidden');
+  document.getElementById('stopBtn').classList.remove('hidden');
+  document.getElementById('msg').textContent = 'Camera starting...';
+  try {
+    if (typeof Html5Qrcode === 'undefined') {
+      throw new Error('QR scanner library could not load. Please check internet and refresh.');
+    }
+    scanner = new Html5Qrcode('reader');
+    const cfg = {fps: 10, qrbox: {width: 230, height: 230}};
+    try {
+      await scanner.start({facingMode: 'environment'}, cfg, onScanSuccess, () => {});
+    } catch (e) {
+      const cams = await Html5Qrcode.getCameras();
+      if (!cams || !cams.length) throw e;
+      const back = cams.find(c => /back|rear|environment/i.test(c.label || '')) || cams[cams.length - 1];
+      await scanner.start(back.id, cfg, onScanSuccess, () => {});
+    }
+    document.getElementById('msg').textContent = 'Point camera at office QR.';
+  } catch (e) {
+    console.error(e);
+    const errText = String(e?.message || e || '');
+    document.getElementById('msg').textContent = errText.toLowerCase().includes('library')
+      ? errText
+      : 'Camera could not start. Allow camera permission in browser settings and try again.';
+    await stopScanner();
+  }
+}
+
+async function stopScanner() {
+  if (scanner) {
+    try { await scanner.stop(); } catch (e) {}
+    try { scanner.clear(); } catch (e) {}
+    scanner = null;
+  }
+  document.getElementById('reader').classList.add('hidden');
+  document.getElementById('stopBtn').classList.add('hidden');
+  document.getElementById('scanBtn').classList.remove('hidden');
+}
+
+async function logout() {
+  try {
+    const fd = new FormData();
+    fd.append('csrf_token', document.querySelector('meta[name=csrf-token]').content);
+    await fetch('member_api.php?action=logout', {method: 'POST', body: fd, cache: 'no-store'});
+  } catch (e) {}
+  location.href = 'member_login.php';
+}
+
+loadMe();
+loadNotifications();
+if (initialQR) setTimeout(() => sendScan(initialQR), 500);
+</script>
+</body>
+</html>
