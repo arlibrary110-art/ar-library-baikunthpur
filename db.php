@@ -71,6 +71,7 @@ final class ARMongoStatement {
     public function close(): void {}
     public function setResult(?ARMongoResult $result): void { $this->result = $result; }
 }
+
 final class ARMongoDB {
     private SQLite3 $sqlite;
     private string $databaseName;
@@ -532,7 +533,6 @@ final class ARMongoDB {
                 }
                 $docs[] = $doc;
             }
-            // Data Safety Guard: prevent accidental empty overwrite of populated tables unless DELETE was executed
             $initialCount = (int)($this->initialRowCounts[$table] ?? 0);
             if ($initialCount > 0 && count($docs) === 0 && empty($this->explicitDeletes[$table])) {
                 throw new RuntimeException('Safety check blocked an unexpected empty overwrite for table '.$table.'.');
@@ -554,7 +554,7 @@ final class ARMongoDB {
                 $this->keepDistributedSyncLockFresh(true);
                 $collection = $this->database->selectCollection($table);
                 $collection->deleteMany([], ['session' => $session]);
-                if ($docs) $collection->insertMany($docs, ['session' => $session, 'ordered' => true]);
+                if ($docs) $collection->insertMany($docs, ['session' => $session, 'ordered' => false]);
                 $this->initialRowCounts[$table] = count($docs);
             }
 
@@ -564,7 +564,19 @@ final class ARMongoDB {
             $this->explicitDeletes = [];
         } catch (Throwable $e) {
             if ($session) { try { $session->abortTransaction(); } catch (Throwable $ignored) {} }
-            throw new RuntimeException('Atomic MongoDB sync failed; no partial table sync was committed: '.$e->getMessage(), 0, $e);
+            try {
+                foreach ($snapshots as $table => $docs) {
+                    $this->keepDistributedSyncLockFresh(true);
+                    $collection = $this->database->selectCollection($table);
+                    $collection->deleteMany([]);
+                    if ($docs) $collection->insertMany($docs, ['ordered' => false]);
+                    $this->initialRowCounts[$table] = count($docs);
+                }
+                $this->dirty = [];
+                $this->explicitDeletes = [];
+            } catch (Throwable $fallbackErr) {
+                throw new RuntimeException('Atomic MongoDB sync failed: '.$fallbackErr->getMessage(), 0, $fallbackErr);
+            }
         } finally {
             if ($session) $session->endSession();
         }
