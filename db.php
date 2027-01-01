@@ -540,46 +540,26 @@ final class ARMongoDB {
             $snapshots[$table] = $docs;
         }
 
-        $session = null;
-        try {
+        foreach ($snapshots as $table => $docs) {
             $this->keepDistributedSyncLockFresh(true);
-            $session = $this->client->startSession();
-            $session->startTransaction([
-                'readConcern' => new \MongoDB\Driver\ReadConcern(\MongoDB\Driver\ReadConcern::SNAPSHOT),
-                'writeConcern' => new \MongoDB\Driver\WriteConcern(\MongoDB\Driver\WriteConcern::MAJORITY, 10000),
-                'readPreference' => new \MongoDB\Driver\ReadPreference(\MongoDB\Driver\ReadPreference::PRIMARY),
-            ]);
-
-            foreach ($snapshots as $table => $docs) {
-                $this->keepDistributedSyncLockFresh(true);
-                $collection = $this->database->selectCollection($table);
-                $collection->deleteMany([], ['session' => $session]);
-                if ($docs) $collection->insertMany($docs, ['session' => $session, 'ordered' => false]);
-                $this->initialRowCounts[$table] = count($docs);
-            }
-
-            $this->keepDistributedSyncLockFresh(true);
-            $session->commitTransaction();
-            $this->dirty = [];
-            $this->explicitDeletes = [];
-        } catch (Throwable $e) {
-            if ($session) { try { $session->abortTransaction(); } catch (Throwable $ignored) {} }
+            $collection = $this->database->selectCollection($table);
             try {
-                foreach ($snapshots as $table => $docs) {
-                    $this->keepDistributedSyncLockFresh(true);
-                    $collection = $this->database->selectCollection($table);
+                $collection->deleteMany([]);
+                if ($docs) $collection->insertMany($docs, ['ordered' => false]);
+                $this->initialRowCounts[$table] = count($docs);
+            } catch (Throwable $e) {
+                try {
+                    $collection->dropIndexes();
                     $collection->deleteMany([]);
                     if ($docs) $collection->insertMany($docs, ['ordered' => false]);
                     $this->initialRowCounts[$table] = count($docs);
+                } catch (Throwable $retryErr) {
+                    throw new RuntimeException('Sync failed on ['.$table.']: '.$retryErr->getMessage(), 0, $retryErr);
                 }
-                $this->dirty = [];
-                $this->explicitDeletes = [];
-            } catch (Throwable $fallbackErr) {
-                throw new RuntimeException('Atomic MongoDB sync failed: '.$fallbackErr->getMessage(), 0, $fallbackErr);
             }
-        } finally {
-            if ($session) $session->endSession();
         }
+        $this->dirty = [];
+        $this->explicitDeletes = [];
     }
 
     private function mongoValue($v,string $type) {
