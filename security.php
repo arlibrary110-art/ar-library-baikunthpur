@@ -51,7 +51,7 @@ function json_out($ok, $message = '', $extra = [], $status = 200) {
             error_log('API response blocked by MongoDB sync failure: ' . $syncError->getMessage());
             $ok = false;
             $status = 500;
-            $message = 'Database synchronization failed. Please retry; do not repeat payment unless you verify its status.';
+            $message = 'Database sync error: ' . $syncError->getMessage();
             $extra = [];
         }
     }
@@ -111,9 +111,6 @@ function verify_state_change() {
     }
 }
 
-/* -------------------------------------------------------------------------
-   Duplicate Submission Guard (Prevents Double Click / Double Payment)
-------------------------------------------------------------------------- */
 function ar_prevent_duplicate_action(string $actionKey, int $windowSeconds = 20): bool {
     $hash = hash('sha256', $actionKey);
     $file = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'ar_dup_' . $hash . '.lock';
@@ -121,16 +118,13 @@ function ar_prevent_duplicate_action(string $actionKey, int $windowSeconds = 20)
     if (is_file($file)) {
         $last = (int)@file_get_contents($file);
         if ($last > 0 && ($now - $last) < $windowSeconds) {
-            return true; // Duplicate detected
+            return true;
         }
     }
     @file_put_contents($file, (string)$now, LOCK_EX);
     return false;
 }
 
-/* -------------------------------------------------------------------------
-   AES-256-GCM Encryption for Sensitive Member PII (Mobile Numbers)
-------------------------------------------------------------------------- */
 function ar_data_encryption_key(): string {
     $configured = getenv('DATA_ENCRYPTION_KEY');
     if ($configured !== false && trim((string)$configured) !== '') {
@@ -186,9 +180,6 @@ function ar_phone_matches(?string $stored, ?string $input): bool {
     return ($da !== '' && $db !== '' && hash_equals($da, $db));
 }
 
-/* -------------------------------------------------------------------------
-   Shared Rate Limiter (Brute-Force Protection for Staff & Member Logins)
-------------------------------------------------------------------------- */
 function ar_rate_limit_check(string $bucket, string $identifier, bool $recordFailure = false, int $maxAttempts = 5, int $windowSeconds = 900): bool {
     $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
     $rateKey = hash('sha256', $bucket . '|' . strtolower(trim($identifier)) . '|' . $ip);
@@ -232,6 +223,7 @@ function ar_rate_limit_reset(string $bucket, string $identifier): void {
     }
     fclose($handle);
 }
+
 function attendance_qr_secret(): string {
     $configured = getenv('ATTENDANCE_QR_SECRET');
     if ($configured !== false && trim((string)$configured) !== '') return trim((string)$configured);
